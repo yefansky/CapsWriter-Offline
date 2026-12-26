@@ -12,11 +12,18 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import cw_ui
 import start_manager as sm
 from cw_ui import (
     FONT_CANDIDATES,
+    HAS_PILLOW,
     HOTWORD_FILE_HEADER,
     PALETTE,
+    RoundedButton,
+    RoundedEntry,
+    RoundedLabel,
+    RoundedPanel,
+    STATUS_STYLES,
     append_hotword_entry,
     append_hotword_entries,
     layout_mode,
@@ -37,14 +44,91 @@ from cw_ui import (
 )
 
 
+def _relative_luminance(color: str) -> float:
+    text = color.lstrip("#")
+    values = [int(text[index:index + 2], 16) / 255.0 for index in (0, 2, 4)]
+
+    def linear(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (linear(value) for value in values)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _contrast_ratio(foreground: str, background: str) -> float:
+    lighter, darker = sorted(
+        (_relative_luminance(foreground), _relative_luminance(background)), reverse=True,
+    )
+    return (lighter + 0.05) / (darker + 0.05)
+
+
 class CwUiHelperTests(TestCase):
-    def test_palette_is_ink_graphite_with_mint_status_and_warm_white_text(self):
-        self.assertEqual(PALETTE["background"], "#0B1220")
-        self.assertEqual(PALETTE["sidebar"], "#08101C")
-        self.assertEqual(PALETTE["mint"], "#62E2BB")
-        self.assertEqual(PALETTE["text"], "#F3EFE6")
-        # 暖白不是刺眼纯白，且与深底形成清晰对比
-        self.assertNotEqual(PALETTE["text"], "#FFFFFF")
+    def test_palette_is_light_purple_theme_with_readable_rest_hover_and_status_contrast(self):
+        expected = {
+            "background": "#F8F7FB",
+            "sidebar": "#F1EFF8",
+            "panel": "#F8F7FB",
+            "surface": "#FFFFFF",
+            "surface_alt": "#F1EFF7",
+            "text": "#292638",
+            "muted": "#656176",
+            "subtle": "#777187",
+            "border": "#E5E1ED",
+            "mint": "#7151D9",
+            "mint_hover": "#6444CC",
+            "mint_pressed": "#5638B4",
+            "mint_bg": "#E8E2FD",
+            "mint_text": "#5736B3",
+            "ink": "#FFFFFF",
+            "success": "#167456",
+            "success_bg": "#E7F7EF",
+        }
+        for key, value in expected.items():
+            self.assertEqual(PALETTE[key], value, key)
+        self.assertIn("danger", PALETTE)
+        self.assertIn("danger_bg", PALETTE)
+        # 浅色主题：背景与日志底都应是高明度浅底。
+        self.assertGreater(_relative_luminance(PALETTE["background"]), 0.85)
+        self.assertGreater(_relative_luminance(PALETTE["log_bg"]), 0.9)
+        self.assertNotEqual(PALETTE["text"], PALETTE["surface"])
+
+        # 所有按钮变体、导航和状态标签在静止、悬停、按压与选中态都必须可读。
+        contrast_pairs = [
+            ("主按钮静止", PALETTE["ink"], PALETTE["mint"]),
+            ("主按钮悬停", PALETTE["ink"], PALETTE["mint_hover"]),
+            ("主按钮按压", PALETTE["ink"], PALETTE["mint_pressed"]),
+            ("次按钮静止", PALETTE["text"], PALETTE["surface"]),
+            ("次按钮悬停", PALETTE["text"], PALETTE["hover"]),
+            ("次按钮按压", PALETTE["text"], PALETTE["surface_alt"]),
+            ("幽灵按钮静止", PALETTE["muted"], PALETTE["background"]),
+            ("幽灵按钮悬停", PALETTE["text"], PALETTE["hover"]),
+            ("折叠按钮静止", PALETTE["mint_text"], PALETTE["background"]),
+            ("折叠按钮悬停", PALETTE["mint_pressed"], PALETTE["hover"]),
+            ("危险按钮静止", PALETTE["danger"], PALETTE["surface"]),
+            ("危险按钮悬停文字", PALETTE["danger_hover"], PALETTE["danger_bg"]),
+            ("危险按钮按压", PALETTE["ink"], PALETTE["danger_pressed"]),
+            ("暂停按钮静止", PALETTE["danger"], PALETTE["danger_bg"]),
+            ("暂停按钮悬停", PALETTE["ink"], PALETTE["danger"]),
+            ("暂停按钮按压", PALETTE["ink"], PALETTE["danger_pressed"]),
+            ("导航静止", PALETTE["muted"], PALETTE["sidebar"]),
+            ("导航悬停", PALETTE["text"], PALETTE["hover"]),
+            ("导航选中", PALETTE["mint_text"], PALETTE["mint_bg"]),
+            ("在线状态", PALETTE["success"], PALETTE["success_bg"]),
+            ("离线状态", PALETTE["danger"], PALETTE["danger_bg"]),
+            ("引擎状态", PALETTE["text"], PALETTE["surface"]),
+            ("日志文字", PALETTE["text"], PALETTE["log_bg"]),
+            ("占位文字", PALETTE["subtle"], PALETTE["surface"]),
+        ]
+        for label, foreground, background in contrast_pairs:
+            self.assertGreaterEqual(
+                _contrast_ratio(foreground, background), 4.5,
+                f"{label}: {foreground} on {background}",
+            )
+        # 禁用态文字保持可辨识，但允许低于正文对比度。
+        self.assertGreaterEqual(
+            _contrast_ratio(PALETTE["subtle"], PALETTE["surface_alt"]), 3.0,
+        )
+        self.assertEqual(STATUS_STYLES["MicOnline.TLabel"], ("success_bg", "success", "success"))
 
     def test_responsive_breakpoints_and_narrow_sidebar(self):
         self.assertEqual(layout_mode(0), "wide")
@@ -114,6 +198,185 @@ class CwUiHelperTests(TestCase):
         self.assertEqual(parse_hotword_entries(restored_doc), parse_hotword_entries(appended))
         self.assertIn("# 注释", restored_doc)
         self.assertIn("# 尾部", restored_doc)
+
+
+class PillowVisualContractTests(TestCase):
+    def setUp(self):
+        self.assertTrue(HAS_PILLOW, "视觉契约需要 Pillow 抗锯齿渲染")
+        self.root = tk.Tk()
+        self.root.geometry("460x320+20+20")
+        self.addCleanup(self._destroy_root)
+        self.root.update_idletasks()
+
+    def _destroy_root(self):
+        try:
+            self.root.update_idletasks()
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _params(render_key):
+        return dict(render_key[1])
+
+    def test_rounded_button_image_gradient_shadow_press_focus_and_disabled_feedback(self):
+        calls = []
+        button = RoundedButton(
+            self.root, text="保存", command=lambda: calls.append("ok"),
+            variant="accent", padx=14, pady=8,
+        )
+        button.pack(pady=8)
+        self.root.update()
+        bg_items = button.find_withtag("cw_button_bg")
+        self.assertTrue(bg_items)
+        self.assertEqual(button.type(bg_items[0]), "image")
+        text_items = button.find_withtag("cw_button_text")
+        self.assertEqual(button.itemcget(text_items[0], "text"), "保存")
+        self.assertEqual(button.cget("background"), PALETTE["mint"])
+        self.assertEqual(button.cget("foreground"), PALETTE["ink"])
+        self.assertTrue(button._photo_cache)
+        self.assertIn(str(button._photo), self.root.tk.call("image", "names"))
+
+        normal_key = button._render_key
+        normal = self._params(normal_key)
+        button._on_enter()
+        hover_key = button._render_key
+        hover = self._params(hover_key)
+        self.assertNotEqual(hover_key, normal_key)
+        self.assertEqual(hover["fill"], PALETTE["mint_hover"])
+        self.assertEqual(hover["shift"], 0.0)
+        self.assertGreater(hover["shadow_alpha"], 0)
+        self.assertNotEqual(hover["top_light"], normal["top_light"])
+
+        button._on_press()
+        press_key = button._render_key
+        press = self._params(press_key)
+        self.assertNotEqual(press_key, hover_key)
+        self.assertEqual(press["shift"], 1.0)
+        self.assertLess(press["shadow_alpha"], hover["shadow_alpha"])
+        self.assertLess(press["shadow_blur"], hover["shadow_blur"])
+        self.assertGreater(press["dark_edge_alpha"], 0)
+        self.assertGreater(press["highlight_alpha"] if press["highlight_alpha"] else hover["highlight_alpha"], 0)
+        button._on_release(SimpleNamespace(x=-1, y=-1))
+        button._on_leave()
+        self.assertEqual(calls, [])
+
+        rest_key = button._render_key
+        button._on_focus_in()
+        focus_key = button._render_key
+        focus = self._params(focus_key)
+        self.assertNotEqual(focus_key, rest_key)
+        self.assertTrue(focus["focus_ring"])
+        self.assertEqual(focus["focus_color"], PALETTE["mint_pressed"])
+        button._on_focus_out()
+
+        button.configure(state="disabled")
+        disabled = self._params(button._render_key)
+        self.assertEqual(disabled["fill"], PALETTE["surface_alt"])
+        self.assertEqual(disabled["shadow_alpha"], 0)
+        self.assertFalse(disabled["focus_ring"])
+        button.configure(state="normal")
+        button.invoke()
+        self.assertEqual(calls, ["ok"])
+
+    def test_secondary_and_danger_buttons_float_with_white_and_berry_variants(self):
+        card = RoundedButton(self.root, text="添加", variant="card")
+        danger = RoundedButton(self.root, text="删除选中", variant="danger")
+        card.pack()
+        danger.pack()
+        self.root.update()
+        self.assertEqual(card.cget("background"), PALETTE["surface"])
+        self.assertEqual(self._params(card._render_key)["fill"], PALETTE["surface"])
+        self.assertGreater(self._params(card._render_key)["shadow_alpha"], 0)
+        self.assertEqual(danger.cget("foreground"), PALETTE["danger"])
+        card._on_enter()
+        self.assertEqual(self._params(card._render_key)["fill"], PALETTE["hover"])
+        danger._on_enter()
+        danger_hover = self._params(danger._render_key)
+        self.assertEqual(danger_hover["fill"], PALETTE["danger_bg"])
+        danger._on_press()
+        danger_press = self._params(danger._render_key)
+        self.assertEqual(danger_press["fill"], PALETTE["danger_pressed"])
+        self.assertEqual(danger_press["shift"], 1.0)
+
+    def test_nav_buttons_render_six_handdrawn_linear_icons_and_keep_labels(self):
+        labels = {
+            "recent": "最近输出",
+            "words": "常用词",
+            "shortcuts": "快捷键",
+            "mappings": "转换词",
+            "logs": "运行日志",
+            "system": "系统设置",
+        }
+        for icon_name, label in labels.items():
+            button = RoundedButton(
+                self.root, text=label, variant="nav", align="w", padx=12, pady=9,
+            )
+            button.pack(fill="x")
+            self.root.update()
+            self.assertEqual(button._icon_name, icon_name)
+            self.assertEqual(button.cget("text"), label)
+            icon_items = button.find_withtag("cw_nav_icon")
+            self.assertTrue(icon_items, label)
+            self.assertEqual(button.type(icon_items[0]), "image")
+            self.assertEqual(button._outline, "")
+            button.destroy()
+
+    def test_rounded_label_entry_panel_are_cached_images_and_success_status_uses_green_pair(self):
+        label = RoundedLabel(
+            self.root, text="麦克风：在线", style="MicOnline.TLabel",
+            outer_bg=PALETTE["panel"],
+        )
+        label.pack(fill="x")
+        entry = RoundedEntry(
+            self.root, colors=PALETTE, outer_bg=PALETTE["background"], width=220, height=36,
+        )
+        entry.pack(pady=6)
+        panel = RoundedPanel(
+            self.root, colors=PALETTE, outer_bg=PALETTE["background"],
+            fill="panel", outline="border",
+        )
+        panel.pack(fill="both", expand=True)
+        self.root.update()
+
+        self.assertEqual(label.cget("background"), PALETTE["success_bg"])
+        self.assertEqual(label.cget("foreground"), PALETTE["success"])
+        status_bg = label.find_withtag("cw_status_bg")
+        self.assertTrue(status_bg)
+        self.assertEqual(label.type(status_bg[0]), "image")
+        status_text = label.find_withtag("cw_status_text")
+        self.assertEqual(label.itemcget(status_text[0], "text"), "麦克风：在线")
+        self.assertTrue(label._photo_cache)
+
+        entry_bg = entry._canvas.find_withtag("cw_entry_border")
+        self.assertTrue(entry_bg)
+        self.assertEqual(entry._canvas.type(entry_bg[0]), "image")
+        unfocused_key = entry._render_key
+        entry._on_focus_in()
+        focused = self._params(entry._render_key)
+        self.assertNotEqual(entry._render_key, unfocused_key)
+        self.assertEqual(focused["outline"], PALETTE["mint"])
+        self.assertEqual(focused["outline_width"], 2.0)
+        entry._on_focus_out()
+
+        panel_bg = panel._canvas.find_withtag("cw_panel_bg")
+        self.assertTrue(panel_bg)
+        self.assertEqual(panel._canvas.type(panel_bg[0]), "image")
+        self.assertTrue(panel._photo_cache)
+
+    def test_render_image_cache_is_bounded(self):
+        self.assertLessEqual(len(cw_ui._IMAGE_CACHE), cw_ui.IMAGE_CACHE_LIMIT)
+        with patch.object(cw_ui, "IMAGE_CACHE_LIMIT", 3):
+            for index in range(8):
+                image = cw_ui._cached_render(
+                    ("bounded-test", index),
+                    lambda index=index: cw_ui._render_rounded_image(
+                        24 + index, 18, fill=PALETTE["surface"], radius=8,
+                    ),
+                )
+                self.assertIsNotNone(image)
+            self.assertLessEqual(len(cw_ui._IMAGE_CACHE), 3)
+        self.assertLessEqual(len(cw_ui._IMAGE_CACHE), cw_ui.IMAGE_CACHE_LIMIT)
 
 
 class ManagerUiTestCase(TestCase):
@@ -457,7 +720,12 @@ class ManagerUiTestCase(TestCase):
         self._map_app("860x560+10+10")
         self.assertEqual(self.app._layout_mode, "compact")
         self.assertEqual(self.app.brand_label.cget("text"), "本地语音")
-        self.assertGreaterEqual(len(self.app._brand_icon.find_all()), 5)
+        brand_icon = self.app._brand_icon
+        if isinstance(brand_icon, tk.Canvas):
+            self.assertGreaterEqual(len(brand_icon.find_all()), 5)
+        else:
+            # 统一应用紫色麦克风图标改为图像标签，加载失败时保留符号回退。
+            self.assertTrue(str(brand_icon.cget("image") or "") or brand_icon.cget("text"))
         self.assertEqual(self.app.page_subtitle.winfo_manager(), "")
         self.assertEqual(self.app._restart_button.cget("style"), "Card.TButton")
         self.assertEqual(self.app.input_toggle_button.cget("style"), "InputEnabled.TButton")
@@ -604,6 +872,31 @@ class ManagerUiTestCase(TestCase):
         self.assertEqual(style.lookup("Accent.TButton", "background", ("active",)), PALETTE["mint_hover"])
         self.assertEqual(str(self.app._word_tables["client"].tag_configure("cw_hover", "background")), PALETTE["hover"])
         self.assertTrue(self.app._word_tables["client"].bind("<Motion>"))
+
+    def test_nav_buttons_keep_six_texts_with_icons_and_borderless_soft_purple_selection(self):
+        self._map_app()
+        labels = {
+            "recent": "最近输出",
+            "words": "常用词",
+            "shortcuts": "快捷键",
+            "mappings": "转换词",
+            "logs": "运行日志",
+            "system": "系统设置",
+        }
+        for key, label in labels.items():
+            button = self.app._nav_buttons[key]
+            self.assertEqual(button.cget("text"), label)
+            self.assertEqual(button._icon_name, key)
+            self.assertTrue(button.find_withtag("cw_nav_icon"), key)
+        self.app._show_page("words")
+        selected = self.app._nav_buttons["words"]
+        self.assertEqual(selected.cget("background"), PALETTE["mint_bg"])
+        self.assertEqual(selected.cget("foreground"), PALETTE["mint_text"])
+        self.assertEqual(selected._outline, "")
+        self.assertEqual(selected._border_width, 0)
+        self.assertIn("麦克风", self.app.mic_status.cget("text"))
+        self.assertEqual(self.app.mic_status.cget("background"), PALETTE["success_bg"])
+        self.assertTrue(self.app.mic_status.find_withtag("cw_status_bg"))
 
 
 if __name__ == "__main__":

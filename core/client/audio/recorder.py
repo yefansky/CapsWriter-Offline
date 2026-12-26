@@ -22,6 +22,7 @@ from core.client.audio.file_manager import AudioFileManager
 from core.client.connection import WebSocketManager
 from core.protocol import AudioMessage
 from . import logger
+from .input_health import InputHealthAccumulator, record_input_health
 
 if TYPE_CHECKING:
     from core.client.state import ClientState
@@ -231,6 +232,7 @@ class AudioRecorder:
         self._cache: list = []
         self._recording_epoch: Optional[int] = None
         self._pcm = PCMStreamProcessor()
+        self._input_health = InputHealthAccumulator()
         self._session_active = False
         self._audio_file_created = False
         self._audio_file_finished = False
@@ -245,20 +247,21 @@ class AudioRecorder:
         """快捷访问桥接到 app.ws"""
         return self.app.ws
 
-    async def _send_message(self, message: AudioMessage) -> None:
-        """发送消息到服务端"""
+    async def _send_message(self, message: AudioMessage) -> bool:
+        """发送消息到服务端，返回是否发送成功。"""
         if not self._ws_manager.is_connected:
             if message.is_final:
                 self.state.pop_audio_file(message.task_id)
                 console.print('    服务端未连接，无法发送\n')
                 logger.warning("服务端未连接，无法发送音频数据")
-            return
+            return False
 
         # 使用 WebSocketManager 发送协议消息
         success = await self._ws_manager.send(message)
         if not success and message.is_final:
             self.state.pop_audio_file(message.task_id)
             # 具体错误日志由 WebSocketManager 记录
+        return bool(success)
 
     def _build_message(self, data: str, is_final: bool) -> AudioMessage:
         """构造麦克风音频协议消息。"""
@@ -278,6 +281,7 @@ class AudioRecorder:
         """重置一次录音会话的缓存、降采样器与文件状态。"""
         self._cache = []
         self._pcm.reset()
+        self._input_health.reset()
         self._session_active = False
         self._audio_file_created = False
         self._audio_file_finished = False
@@ -295,6 +299,7 @@ class AudioRecorder:
         self._duration = 0.0
         self._cache = []
         self._pcm.reset()
+        self._input_health.reset()
         self._session_active = True
         self._audio_file_created = False
         self._audio_file_finished = False
@@ -347,10 +352,16 @@ class AudioRecorder:
             np.ascontiguousarray(mono, dtype=np.float32).tobytes()
         ).decode('utf-8')
         try:
-            await self._send_message(self._build_message(encoded, is_final=False))
+            send_result = await self._send_message(
+                self._build_message(encoded, is_final=False)
+            )
         except Exception as exc:
             # 与原先后台发送任务的容错保持一致：单次发送失败不应中断整段录音。
             logger.error(f"发送音频数据失败: {exc}", exc_info=True)
+        else:
+            # 健康统计只覆盖最终实际发给 ASR 的 16 kHz float PCM，不保留音频。
+            if mono.size > 0 and send_result is not False:
+                self._input_health.add(mono)
 
     def _finish_audio_file(self) -> None:
         """幂等结束音频文件写入。"""
@@ -428,6 +439,21 @@ class AudioRecorder:
                     console.print(f'任务标识：{self.task_id}')
                     console.print(f'    录音时长：{self._duration:.2f}s')
                     logger.info(f"录音任务完成，任务ID: {self.task_id}, 时长: {self._duration:.2f}s")
+
+                    # 发送 final 前写入有界内存，供结果处理器按 task_id 取出。
+                    health = self._input_health.snapshot()
+                    if self.task_id:
+                        record_input_health(self.task_id, health)
+                    if health.is_silent:
+                        logger.warning(
+                            f"CW_INPUT_SILENT peak={health.peak:.6f} rms={health.rms:.6f} "
+                            f"task_id={self.task_id} duration={self._duration:.2f}s"
+                        )
+                    else:
+                        logger.info(
+                            f"CW_INPUT_SIGNAL peak={health.peak:.6f} rms={health.rms:.6f} "
+                            f"task_id={self.task_id} duration={self._duration:.2f}s"
+                        )
 
                     # 告诉服务端音频片段结束了
                     final_message = self._build_message('', is_final=True)

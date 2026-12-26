@@ -25,6 +25,8 @@ from core.tools.zhconv import convert as zhconv_convert
 from core.client.audio.file_manager import AudioFileManager
 from core.client.llm.llm_write_md import write_llm_md
 from core.output_history import record_output
+from core.client.audio.input_health import pop_input_health
+from core.client.hotword import voice_rescue
 
 if TYPE_CHECKING:
     from core.client.state import ClientState
@@ -56,6 +58,34 @@ def _safe_record_output(task_id: str, text: str) -> None:
         record_output(task_id, text)
     except Exception:
         logger.debug("输出历史记录失败")
+
+
+def _fillers_enabled() -> bool:
+    """读取语气词清理开关；配置异常时按默认开启安全回退。"""
+    try:
+        from core.runtime_settings import load_settings
+        settings = load_settings()
+        if isinstance(settings, dict):
+            value = settings.get("remove_fillers", True)
+            if isinstance(value, bool):
+                return value
+    except Exception:
+        logger.debug("读取语气词清理配置失败，按默认开启处理")
+    return True
+
+
+def _remove_fillers(text: str) -> str:
+    """按配置清理语气词；开关关闭或清理异常时保持原文。"""
+    if not text or not _fillers_enabled():
+        return text
+    try:
+        from core.client.output.fillers import clean_fillers
+        cleaned = clean_fillers(text)
+        if isinstance(cleaned, str):
+            return cleaned
+    except Exception:
+        logger.debug("语气词清理失败，回退原文本")
+    return text
 
 
 class ResultProcessor:
@@ -164,7 +194,100 @@ class ResultProcessor:
                 
         except Exception as e:
             logger.debug(f"检测按键状态失败: {e}")
-    
+
+    def _observe_final_text(self, text: str) -> None:
+        """通知音频流管理器最终结果；空白用于保留静音假健康重连。"""
+        try:
+            self.app.stream.observe_recognition_result(text)
+        except Exception as exc:
+            logger.debug(f"观察最终识别结果失败: {exc}")
+
+    def _archive_audio_result(
+        self,
+        message: RecognitionMessage,
+        text: str,
+    ):
+        """清理任务音频映射，并保留原有录音归档与日记行为。"""
+        file_path = None
+        try:
+            file_path = self.state.pop_audio_file(message.task_id)
+        except Exception as exc:
+            logger.debug(f"清理任务音频文件映射失败: {exc}")
+
+        if not Config.save_audio:
+            return None
+
+        file_audio = None
+        if file_path:
+            try:
+                file_manager = AudioFileManager()
+                file_manager.file_path = file_path
+                file_audio = file_manager.rename(text, message.time_start)
+            except Exception as exc:
+                logger.warning(f"录音归档重命名失败: {exc}")
+
+        try:
+            self.diary.write(text, message.time_start, file_audio)
+        except Exception as exc:
+            logger.warning(f"写入日记失败: {exc}")
+        return file_audio
+
+    def _registered_hot_terms(self) -> tuple:
+        """取得当前已登记的热词目标词，供声学救援限定候选。"""
+        try:
+            corrector = self.hotword.get_phoneme_corrector()
+            terms = getattr(corrector, "literal_targets", None)
+            if terms is None:
+                hotwords = getattr(corrector, "hotwords", None)
+                if isinstance(hotwords, dict):
+                    terms = hotwords.keys()
+            if isinstance(terms, str):
+                terms = (terms,)
+            if terms is None:
+                return ()
+            return tuple(
+                term for term in terms
+                if isinstance(term, str) and term
+            )
+        except Exception:
+            return ()
+
+    def _voice_rescue_text(self, text: str, features_array) -> str:
+        """仅对同任务且有声学特征的原始 ASR 文本做弱证据救援。"""
+        if (
+            not Config.hot
+            or not isinstance(text, str)
+            or not text.strip()
+            or features_array is None
+        ):
+            return text
+        try:
+            terms = self._registered_hot_terms()
+            templates = voice_rescue.load_templates_cached()
+            rescued = voice_rescue.rescue(
+                text, terms, features_array, templates
+            )
+            if isinstance(rescued, str) and rescued:
+                return rescued
+        except Exception:
+            logger.debug("声学确认救援失败，回退原始识别文本")
+        return text
+
+    def _finish_empty_result(
+        self,
+        message: RecognitionMessage,
+        reason: str,
+        observe_text: str = "",
+    ) -> None:
+        """空/静音结果不进入词库、历史、剪贴板或 LLM，但保留清理与重连。"""
+        self._observe_final_text(observe_text)
+        self._archive_audio_result(message, "")
+        logger.debug(
+            f"最终识别结果按空处理，已跳过文本输出: "
+            f"task_id={message.task_id}, reason={reason}"
+        )
+        console.line()
+
     async def start(self) -> None:
         """开启工作循环（含自动重联）"""
         while not self._exit_event.is_set():
@@ -194,13 +317,12 @@ class ResultProcessor:
 
 
         # 使用 text 字段（简单拼接结果，用于语音输入）
-        text = message.text
+        text = message.text if isinstance(message.text, str) else ""
         original_text = text  # 保存原始识别结果
         delay = message.time_complete - message.time_submit
 
         if message.is_final:
             logger.info(f"收到最终识别结果: {text}, 时延: {delay:.2f}s")
-            self.app.stream.observe_recognition_result(text)
         else:
             logger.debug(
                 f"接收到识别结果，文本: {text[:50]}{'...' if len(text) > 50 else ''}, "
@@ -211,13 +333,34 @@ class ResultProcessor:
         if not message.is_final:
             return
 
-        # 上下文排序纠错：仅最终结果且开启热词时，在普通纠错前基于原始文本执行
+        # 按 task_id 取出本任务实际发送给 ASR 的 PCM 健康统计。
+        input_health = pop_input_health(message.task_id)
+        if input_health is not None and input_health.is_silent:
+            logger.debug(
+                f"输入健康检查判定为静音，忽略识别文本: task_id={message.task_id}, "
+                f"peak={input_health.peak:.6f}, rms={input_health.rms:.6f}"
+            )
+            self._finish_empty_result(message, reason="silent_input")
+            return
+        input_features = (
+            getattr(input_health, "features", None)
+            if input_health is not None
+            else None
+        )
+
+        # 上下文排序前：仅同任务且开启热词时，对原始 ASR 文本做声学确认救援。
+        base_text = original_text
+        if Config.hot and original_text.strip():
+            base_text = self._voice_rescue_text(original_text, input_features)
+            text = base_text
+
+        # 上下文排序纠错：仅最终结果且开启热词时，在普通纠错前执行
         if Config.hot and original_text:
             try:
-                text = self.hotword.correct_with_context(original_text)
+                text = self.hotword.correct_with_context(base_text)
             except Exception:
                 logger.debug("上下文排序纠错失败，回退原文本")
-                text = original_text
+                text = base_text
             try:
                 self.hotword.observe_context(original_text)
             except Exception:
@@ -243,6 +386,28 @@ class ResultProcessor:
         text = self.hotword.get_rule_corrector().substitute(text)
         hotword_elapsed = time.monotonic() - hotword_start
 
+        # 4. 清理语气词：位于热词纠正、规则替换之后，空白收尾之前；不受热词开关影响
+        hotword_text = text
+        cleaned_text = _remove_fillers(text)
+        fillers_removed = cleaned_text != hotword_text
+        text = cleaned_text
+
+        # 非静音但识别为空白、或末尾符号剥离/规则替换/语气词清理后为空：按空结果收尾，
+        # 不清空剪贴板、不覆盖上次文本，也不进入历史/LLM。
+        if not text or not text.strip():
+            if fillers_removed:
+                # 仅语气词清空：保留清理，但有声语气词不累计无声重连计数
+                self._finish_empty_result(
+                    message,
+                    reason="filler_only",
+                    observe_text=original_text if original_text.strip() else "",
+                )
+            else:
+                self._finish_empty_result(message, reason="blank_text")
+            return
+
+        self._observe_final_text(original_text if original_text.strip() else text)
+
         # 尝试上屏前先保存热词规则后的最终文本；即使无焦点/输出失败也能找回
         _safe_record_output(message.task_id, text)
 
@@ -258,9 +423,9 @@ class ResultProcessor:
         console.print(f'    识别结果：[green]{original_text_stripped}')
 
         # 如果发生了热词替换，显示替换后的结果
-        if original_text_stripped != text:
-            console.print(f'    热词替换：[cyan]{text}')
-            logger.debug(f"热词替换后: {text[:50]}{'...' if len(text) > 50 else ''}")
+        if original_text_stripped != hotword_text:
+            console.print(f'    热词替换：[cyan]{hotword_text}')
+            logger.debug(f"热词替换后: {hotword_text[:50]}{'...' if len(hotword_text) > 50 else ''}")
 
         # 热词匹配情况
         matched_hotwords = correction_result.matches
@@ -318,17 +483,7 @@ class ResultProcessor:
             broadcast_output_udp(text)
 
         # 保存录音与写入 md 文件
-        file_audio = None
-        if Config.save_audio:
-            # 重命名音频文件
-            file_path = self.state.pop_audio_file(message.task_id)
-            if file_path:
-                file_manager = AudioFileManager()
-                file_manager.file_path = file_path
-                file_audio = file_manager.rename(text, message.time_start)
-
-            # 写入日记
-            self.diary.write(text, message.time_start, file_audio)
+        file_audio = self._archive_audio_result(message, text)
 
         # LLM 结果显示和保存
         if Config.llm_enabled and llm_result and llm_result.processed:

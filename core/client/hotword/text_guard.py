@@ -229,11 +229,28 @@ _SVN_PHONETIC_RE = re.compile(r"(?<![A-Za-z0-9_$])(?:艾斯维恩|艾斯微恩)(
 _SVN_S_CONTEXT_RE = re.compile(
     r"(?<![A-Za-z0-9_$])[Ss][ \t]*(?:布恩|文|端|点)(?![A-Za-z0-9_$])"
 )
-_ZI_BEFORE_ALIAS_RE = re.compile(
-    r"(?<![A-Za-z0-9_$])子[ \t]*(?:诶[ \t]*劲[ \t]*特|[Aa][ \t]*君|[Ii][Nn][Jj][Ee][Cc][Tt])(?![A-Za-z0-9_$])",
-    re.IGNORECASE,
+_AGENT_CONTEXT = (
+    "识别", "说", "调用", "分派", "派工", "去干活", "任务", "派", "开",
 )
-_ZI_CONTEXT = ("派", "开", "调用")
+_AGENT_DISPATCH_VERBS = (
+    "去干活", "去做", "去处理", "去执行", "去完成", "去干",
+    "去办", "去查", "去写", "去改", "去跑", "去弄", "干活", "做事",
+)
+_AGENT_STANDALONE_ALIASES = frozenset(("Z一群", "z一群", "字眼群"))
+_AGENT_STANDALONE_STRIP_RE = re.compile(r"[\s，,。.!！?？;；]+")
+_AGENT_ALIAS_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])"
+    r"(?P<prefix>[子字Zz主])[ \t]*"
+    r"(?:"
+    r"[Aa][ \t]*[Gg][ \t]*[Ee][ \t]*[Nn][ \t]*[Tt]"
+    r"|一[ \t]*群"
+    r"|眼[ \t]*群"
+    r"|诶[ \t]*劲[ \t]*特"
+    r"|[Aa][ \t]*君"
+    r"|[Ii][ \t]*[Nn][ \t]*[Jj][ \t]*[Ee][ \t]*[Cc][ \t]*[Tt]"
+    r")"
+    r"(?P<head>[ \t]*头)?"
+)
 _MIXED_PREV_CJK_ALLOWED = frozenset(
     "派开用让给由请和与的是个为把将叫使找看"
 )
@@ -289,6 +306,86 @@ def _apply_replacements(
     return "".join(pieces)
 
 
+_SVN_SBN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.$-])[Ss][ \t]*[Bb][ \t]*[Nn](?![A-Za-z0-9_.$-])"
+)
+_SVN_SBN_CONTEXT = (
+    "提交记录",
+    "提交日志",
+    "提交",
+    "版本库",
+    "检出",
+    "更新",
+    "冲突",
+    "回滚",
+)
+_SVN_SBN_CONNECTOR_RE = re.compile(r"[ \t]*的?[ \t]*")
+_SVN_SBN_REPEAT_DISTANCE = 20
+
+
+def _sbn_right_context(text: str, end: int) -> bool:
+    tail = text[end:]
+    connector = _SVN_SBN_CONNECTOR_RE.match(tail)
+    rest = tail[connector.end():] if connector else tail
+    return any(rest.startswith(keyword) for keyword in _SVN_SBN_CONTEXT)
+
+
+def _sbn_direct_context(text: str, start: int, end: int) -> bool:
+    """SBN 紧邻明确开发语境（前后可带空白或“的”）。"""
+    if _sbn_right_context(text, end):
+        return True
+    left = text[:start].rstrip(" \t")
+    if left.endswith("的"):
+        left = left[:-1].rstrip(" \t")
+    if not any(left.endswith(keyword) for keyword in _SVN_SBN_CONTEXT):
+        return False
+    # 避免“提交 SBN公司”这类左邻关键词但右侧是名称的情况。
+    rest = text[end:].lstrip(" \t")
+    return not rest or not _is_cjk(rest[0])
+
+
+def _repair_registered_sbn(text: str) -> List[Tuple[int, int, str]]:
+    """仅从紧邻开发语境的独立 SBN 出发，扩散到同一短句内的重复指代。"""
+    matches = [
+        match
+        for match in _SVN_SBN_RE.finditer(text)
+        if not _is_in_path_like_token(text, match.start(), match.end())
+    ]
+    anchors = [
+        idx
+        for idx, match in enumerate(matches)
+        if _sbn_direct_context(text, match.start(), match.end())
+    ]
+    if not anchors:
+        return []
+    chosen = set(anchors)
+    for idx, match in enumerate(matches):
+        if idx in chosen:
+            continue
+        # 紧接中文名称（如“SBN公司”）的片段不做重复指代扩散。
+        if _is_cjk(text[match.end():match.end() + 1]):
+            continue
+        for anchor_idx in anchors:
+            anchor = matches[anchor_idx]
+            span_start = min(match.start(), anchor.start())
+            span_end = max(match.end(), anchor.end())
+            if any(ch in _SENTENCE_BREAKS for ch in text[span_start:span_end]):
+                continue
+            gap = max(
+                match.start() - anchor.end(),
+                anchor.start() - match.end(),
+                0,
+            )
+            if gap <= _SVN_SBN_REPEAT_DISTANCE:
+                chosen.add(idx)
+                break
+    return [
+        (match.start(), match.end(), _svn_replacement(text, match.end()))
+        for idx, match in enumerate(matches)
+        if idx in chosen
+    ]
+
+
 def _repair_registered_svn(text: str, terms: Tuple[str, ...]) -> str:
     """SVN 已登记时修复大小写/点分/中文误识与开发语境下的 S 前缀误识。"""
     if "SVN" not in terms or not text:
@@ -335,6 +432,7 @@ def _repair_registered_svn(text: str, terms: Tuple[str, ...]) -> str:
             (match.start(), match.end(), _svn_replacement(text, match.end()))
         )
 
+    replacements.extend(_repair_registered_sbn(text))
     return _apply_replacements(text, replacements)
 
 
@@ -390,17 +488,112 @@ def _repair_mixed_registered_words(text: str, terms: Tuple[str, ...]) -> str:
     return _apply_replacements(text, replacements)
 
 
-def _repair_zi_agent_aliases(text: str, terms: Tuple[str, ...]) -> str:
-    """子agent 已登记时，在派/开/调用语境修复其旧误识别名。"""
-    if "子agent" not in terms or not text:
+def _agent_prefix_blocked(text: str, start: int) -> bool:
+    if start <= 0:
+        return False
+    previous = text[start - 1]
+    if previous.isascii():
+        return previous.isalnum() or previous in "_$"
+    return _is_cjk(previous) and previous in _MIXED_PREV_CJK_BLOCKED
+
+
+def _agent_standalone(text: str) -> bool:
+    return _AGENT_STANDALONE_STRIP_RE.sub("", text) in _AGENT_STANDALONE_ALIASES
+
+
+def _agent_dispatch_follows(text: str, end: int) -> bool:
+    tail = text[end:].lstrip(" \t")
+    return any(tail.startswith(verb) for verb in _AGENT_DISPATCH_VERBS)
+
+
+def _repair_agent_aliases(text: str, terms: Tuple[str, ...]) -> str:
+    """登记子/主 agent 时，在强上下文修复组合前缀、近音与尾部“头”。"""
+    has_zi = "子agent" in terms
+    has_zhu = "主agent" in terms
+    if not (has_zi or has_zhu) or not text:
         return text
     replacements: List[Tuple[int, int, str]] = []
-    for match in _ZI_BEFORE_ALIAS_RE.finditer(text):
+    for match in _AGENT_ALIAS_RE.finditer(text):
+        prefix = match.group("prefix")
+        target = "子agent" if prefix in "子字Zz" else "主agent"
+        if target == "子agent":
+            if not has_zi:
+                continue
+        elif not has_zhu:
+            continue
         if _is_in_path_like_token(text, match.start(), match.end()):
             continue
-        if not _has_nearby_keyword(text, match.start(), match.end(), _ZI_CONTEXT):
+        if _agent_prefix_blocked(text, match.start()):
             continue
-        replacements.append((match.start(), match.end(), "子agent"))
+        head = match.group("head")
+        if head:
+            if not _agent_dispatch_follows(text, match.end()):
+                continue
+        else:
+            following = text[match.end():match.end() + 1]
+            if following and following.isascii() and (
+                following.isalnum() or following in "_.$-"
+            ):
+                continue
+            # “Z一群人”“主一群人”不是在说 agent。
+            if match.group(0).rstrip().endswith("群") and following == "人":
+                continue
+            if not _agent_standalone(text) and not _has_nearby_keyword(
+                text, match.start(), match.end(), _AGENT_CONTEXT
+            ):
+                continue
+            if text[match.start():match.end()] == target:
+                continue
+        replacements.append((match.start(), match.end(), target))
+    return _apply_replacements(text, replacements)
+
+
+_REPEAT_CONNECTORS = ("我说的那个", "就是那个", "那个")
+_REPEAT_PARTICLES = "啊呀吧呢吗嘛哦哈啦呗咯么"
+_REPEAT_TAIL_RE = re.compile(
+    r"[ \t]*(?:[，,][ \t]*)?(?:$|[。.!！?？;；\n]|[" + _REPEAT_PARTICLES + r"])"
+)
+
+
+def _repeat_repair_verbs(terms: Iterable[str]) -> List[str]:
+    """登记词中“2-4 字中文动词 + 一下”的动词部分，去重并按长度倒序。"""
+    verbs: List[str] = []
+    seen = set()
+    for term in terms:
+        if not term or not term.endswith("一下"):
+            continue
+        verb = term[:-2]
+        if not (2 <= len(verb) <= 4) or not all(_is_cjk(ch) for ch in verb):
+            continue
+        if verb not in seen:
+            seen.add(verb)
+            verbs.append(verb)
+    verbs.sort(key=len, reverse=True)
+    return verbs
+
+
+def _repair_registered_repeats(text: str, terms: Iterable[str]) -> str:
+    """补全“动词一下+限定复述+同动词”句末截断的“一下”。"""
+    verbs = _repeat_repair_verbs(terms)
+    if not verbs or "一下" not in text:
+        return text
+    connectors = "|".join(re.escape(item) for item in _REPEAT_CONNECTORS)
+    replacements: List[Tuple[int, int, str]] = []
+    for verb in verbs:
+        verb_re = re.escape(verb)
+        pattern = re.compile(
+            verb_re
+            + r"一下[ \t]*(?:"
+            + connectors
+            + r")[ \t]*"
+            + verb_re
+        )
+        for match in pattern.finditer(text):
+            if not _REPEAT_TAIL_RE.match(text, match.end()):
+                continue
+            if _is_in_path_like_token(text, match.start(), match.end()):
+                continue
+            replacements.append((match.end(), match.end(), "一下"))
     return _apply_replacements(text, replacements)
 
 
@@ -413,8 +606,9 @@ def repair_registered_artifacts(
         return text, []
     text = _repair_registered_svn(text, terms_tuple)
     text = _repair_mixed_registered_words(text, terms_tuple)
-    text = _repair_zi_agent_aliases(text, terms_tuple)
+    text = _repair_agent_aliases(text, terms_tuple)
     text = _repair_legacy_cuda_artifact(text, terms_tuple)
+    text = _repair_registered_repeats(text, terms_tuple)
     return _repair_decimal_artifacts(text, terms_tuple)
 
 

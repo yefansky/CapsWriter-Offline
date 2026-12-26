@@ -480,7 +480,9 @@ class ProcessorContextTests(RankerHarnessMixin, unittest.TestCase):
         ranker = ranker_cls.instances[0]
         self.assertEqual(ranker.correct_calls, [])
         self.assertEqual(ranker.observe_calls, [])
-        self.assertEqual(app.output.outputs, [""])
+        # 空识别属于无文本结果，严格禁止任何输出调用（包括空字符串），
+        # 否则会触发剪贴板保存/粘贴并清空用户原有剪贴板内容。
+        self.assertEqual(app.output.outputs, [])
 
     def test_ranker_exception_keeps_original_chain_working(self):
         ranker_cls = self.install_fake_ranker()

@@ -22,28 +22,62 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         {"key": "caps_lock", "type": "keyboard", "suppress": True, "hold_mode": True, "enabled": True},
         {"key": "x2", "type": "mouse", "suppress": True, "hold_mode": True, "enabled": True},
     ],
+    "remove_fillers": True,
 }
+
+
+def _read_saved_settings() -> dict[str, Any]:
+    """读取原始配置对象；不存在、损坏或非对象时返回空映射。"""
+    try:
+        saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
 
 
 def load_settings() -> dict[str, Any]:
     """返回有效配置；损坏或不存在的文件不影响语音输入启动。"""
-    try:
-        saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        if not isinstance(saved, dict):
-            raise ValueError("配置根节点必须是对象")
-    except (OSError, ValueError, json.JSONDecodeError):
-        return deepcopy(DEFAULT_SETTINGS)
-
+    saved = _read_saved_settings()
     result = deepcopy(DEFAULT_SETTINGS)
-    shortcuts = saved.get("shortcuts")
-    if isinstance(shortcuts, list):
-        result["shortcuts"] = shortcuts
+    result.update(deepcopy(saved))
+    if not isinstance(saved.get("shortcuts"), list):
+        result["shortcuts"] = deepcopy(DEFAULT_SETTINGS["shortcuts"])
+    remove_fillers = saved.get("remove_fillers")
+    result["remove_fillers"] = remove_fillers if type(remove_fillers) is bool else True
     return result
 
 
 def save_settings(settings: dict[str, Any]) -> None:
-    """原子写入，避免客户端在管理器保存中读到半截文件。"""
-    payload = {"shortcuts": settings.get("shortcuts", [])}
+    """原子写入，保留快捷键、开关与未知字段，避免读到半截文件。"""
+    existing = _read_saved_settings()
+    payload = deepcopy(existing)
+    if not isinstance(payload.get("shortcuts"), list):
+        payload["shortcuts"] = deepcopy(DEFAULT_SETTINGS["shortcuts"])
+    if type(payload.get("remove_fillers")) is not bool:
+        payload["remove_fillers"] = True
+
+    incoming = settings if isinstance(settings, dict) else {}
+    if "shortcuts" in incoming:
+        shortcuts = incoming.get("shortcuts")
+        if isinstance(shortcuts, list):
+            payload["shortcuts"] = deepcopy(shortcuts)
+    if "remove_fillers" in incoming:
+        remove_fillers = incoming.get("remove_fillers")
+        if type(remove_fillers) is bool:
+            payload["remove_fillers"] = remove_fillers
+    for key, value in incoming.items():
+        if key not in {"shortcuts", "remove_fillers"}:
+            payload[key] = deepcopy(value)
+
     temporary = SETTINGS_PATH.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(SETTINGS_PATH)
+    try:
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        temporary.replace(SETTINGS_PATH)
+    finally:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass

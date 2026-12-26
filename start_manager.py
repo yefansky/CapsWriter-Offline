@@ -22,7 +22,7 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from config_server import ServerConfig
-from core.client.audio.devices import preferred_input_device
+from core.client.audio.devices import is_remote_input, preferred_input_device
 from core.runtime_settings import ROOT_DIR, load_settings, save_settings
 from core.runtime_self_test import run_frozen_runtime_self_test
 from core.software_update import (
@@ -50,6 +50,37 @@ HOT_FILE = ROOT_DIR / "hot.txt"
 RULE_FILE = ROOT_DIR / "hot-rule.txt"
 SERVER_HOT_FILE = ROOT_DIR / "hot-server.txt"
 MUTEX_NAME = "Local\\CapsWriterOfflineManager"
+BRAND_ICON_SIZE = 26
+
+
+def _hex_luminance(color: str) -> float:
+    """计算十六进制颜色的相对亮度，用于选择清晰的前景色。"""
+    value = str(color).strip().lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    if len(value) != 6:
+        raise ValueError(f"unsupported color: {color}")
+    channels = [int(value[index:index + 2], 16) / 255.0 for index in (0, 2, 4)]
+    linear = [
+        channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+        for channel in channels
+    ]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def readable_foreground(background: str, colors: dict[str, str]) -> str:
+    """在深色正文色与白色之间选择在背景上对比更高的一种。"""
+    white = colors.get("white", "#FFFFFF")
+    dark = colors.get("text", "#292638")
+    try:
+        bg_lum = _hex_luminance(background)
+        dark_lum = _hex_luminance(dark)
+        white_lum = _hex_luminance(white)
+    except (TypeError, ValueError):
+        return white
+    dark_ratio = (max(bg_lum, dark_lum) + 0.05) / (min(bg_lum, dark_lum) + 0.05)
+    white_ratio = (max(bg_lum, white_lum) + 0.05) / (min(bg_lum, white_lum) + 0.05)
+    return dark if dark_ratio >= white_ratio else white
 
 
 def runtime_command(script_name: str) -> list[str]:
@@ -254,6 +285,48 @@ def microphone_status_text(device: dict[str, Any]) -> str:
     return f"麦克风：已连接 · #{device['index']} {device.get('name', '未知设备')}"
 
 
+_INPUT_NOTICE_COOLDOWN_SECONDS = 30.0
+_INPUT_NOTICE_UNSET = object()
+# 只认客户端日志中 recorder.py 输出、且消息体以标记开头的新行，
+# 避免用户语音文本或其它模块日志里出现同名字符串时误触发。
+_INPUT_MARKER_LINE_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,6})?\s+)?"
+    r"(?:WARNING|INFO)\s+"
+    r"\[\s*(?:[^\]\s]*[\\/])?recorder\.py:\s*\d+\s*\]\s+"
+    r"(?P<kind>CW_INPUT_(?:SILENT|SIGNAL))(?:\s|$)"
+)
+
+
+def input_log_markers(client_log: str) -> list[tuple[str, str]]:
+    """提取客户端日志里的输入静音/正常标记，返回 (原始行, 类型)。"""
+    markers: list[tuple[str, str]] = []
+    for raw_line in client_log.splitlines():
+        line = raw_line.strip()
+        match = _INPUT_MARKER_LINE_RE.match(line)
+        if not match:
+            continue
+        kind = "silent" if match.group("kind") == "CW_INPUT_SILENT" else "signal"
+        markers.append((line, kind))
+    return markers
+
+
+def input_device_identity(device: dict[str, Any] | None) -> Any:
+    """生成判断设备切换的稳定标识；断开时返回 None。"""
+    if not isinstance(device, dict) or not device:
+        return None
+    endpoint_id = device.get("endpoint_id")
+    if endpoint_id:
+        return ("endpoint", str(endpoint_id))
+    return ("device", device.get("index"), str(device.get("name", "")))
+
+
+def input_silent_notice_text(device: dict[str, Any] | None) -> str:
+    """静音时复用顶部设备状态显示的简短醒目提示。"""
+    if isinstance(device, dict) and is_remote_input(device):
+        return "未收到声音：请检查手边电脑的麦克风电源或静音"
+    return "未收到声音：请检查麦克风电源或静音"
+
+
 class CapsWriterManager(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -278,6 +351,14 @@ class CapsWriterManager(tk.Tk):
         self._tray_commands: queue.Queue[str] = queue.Queue()
         self._last_log_text = ""
         self._log_refresh_after_id: str | None = None
+        self._input_notice_initialized = False
+        self._input_notice_seen: list[str] = []
+        self._input_notice_seen_set: set[str] = set()
+        self._input_notice_active = False
+        self._input_notice_device_key: Any = None
+        self._input_notice_last_notified: float | None = None
+        self._input_device: dict[str, Any] | None = None
+        self._input_device_key: Any = _INPUT_NOTICE_UNSET
         self.protocol("WM_DELETE_WINDOW", self.hide_window)
         self._build_ui()
         self._start_tray()
@@ -294,7 +375,7 @@ class CapsWriterManager(tk.Tk):
         return font_spec(family, size, weight)
 
     def _configure_vscode_theme(self) -> None:
-        """音频控制台主题：墨蓝石墨底、薄荷绿状态色、暖白清晰中文排版。"""
+        """浅色音频控制台主题：浅紫白底、品牌主紫与清晰中文排版。"""
         import tkinter.font as tkfont
         from cw_ui import (
             MONO_FONT_CANDIDATES,
@@ -305,6 +386,8 @@ class CapsWriterManager(tk.Tk):
         )
 
         colors = dict(PALETTE)
+        colors.setdefault("success", "#167456")
+        colors.setdefault("success_bg", "#E7F7EF")
         self.colors = colors
         families = tkfont.families(self)
         self.font_family = select_font_family(families)
@@ -312,15 +395,19 @@ class CapsWriterManager(tk.Tk):
         self._layout_mode = "wide"
         self._last_window_width = 0
         self._responsive_wraplabels: list[tuple[Any, int]] = []
+        selected_fg = readable_foreground(colors["selection"], colors)
+        hover_fg = readable_foreground(colors["hover"], colors)
+        self._selected_foreground = selected_fg
+        self._hover_foreground = hover_fg
         # __init__ 的默认最小宽度偏大；这里放宽下限，窄屏仍可完整操作。
         self.minsize(720, 560)
 
         self.configure(background=colors["background"])
         self.option_add("*Font", self._font(10))
-        self.option_add("*TCombobox*Listbox.background", colors["panel"])
+        self.option_add("*TCombobox*Listbox.background", colors["surface"])
         self.option_add("*TCombobox*Listbox.foreground", colors["text"])
         self.option_add("*TCombobox*Listbox.selectBackground", colors["selection"])
-        self.option_add("*TCombobox*Listbox.selectForeground", colors["white"])
+        self.option_add("*TCombobox*Listbox.selectForeground", selected_fg)
 
         style = ttk.Style(self)
         style.theme_use("clam")
@@ -340,21 +427,21 @@ class CapsWriterManager(tk.Tk):
         style.configure("Card.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(10))
         style.configure("Panel.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(10))
         style.configure("Title.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(18, "bold"))
-        style.configure("PageTitle.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(22, "bold"))
-        style.configure("Brand.TLabel", background=colors["panel"], foreground=colors["mint"], font=self._font(9, "bold"))
+        style.configure("PageTitle.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(16, "bold"))
+        style.configure("Brand.TLabel", background=colors["sidebar"], foreground=colors["mint"], font=self._font(11, "bold"))
         style.configure("Subtitle.TLabel", background=colors["panel"], foreground=colors["muted"], font=self._font(9))
-        style.configure("CardTitle.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(12, "bold"))
+        style.configure("CardTitle.TLabel", background=colors["panel"], foreground=colors["text"], font=self._font(16, "bold"))
         style.configure("CardSubtitle.TLabel", background=colors["panel"], foreground=colors["muted"], font=self._font(9))
         style.configure("Hint.TLabel", background=colors["background"], foreground=colors["muted"], font=self._font(9))
         style.configure("CardHint.TLabel", background=colors["panel"], foreground=colors["muted"], font=self._font(9))
         style.configure("Muted.TLabel", background=colors["background"], foreground=colors["muted"], font=self._font(9))
         style.configure("QuickHint.TLabel", background=colors["panel"], foreground=colors["muted"], font=self._font(9))
-        style.configure("QuickSuccess.TLabel", background=colors["panel"], foreground=colors["mint_text"], font=self._font(9, "bold"))
+        style.configure("QuickSuccess.TLabel", background=colors["success_bg"], foreground=colors["success"], font=self._font(9, "bold"))
         style.configure("QuickError.TLabel", background=colors["panel"], foreground=colors["danger"], font=self._font(9, "bold"))
         style.configure("AccentText.TLabel", background=colors["panel"], foreground=colors["mint_text"], font=self._font(9, "bold"))
 
-        # 状态胶囊：薄荷绿表示在线/可用，珊瑚红表示暂停/异常
-        style.configure("MicOnline.TLabel", background=colors["mint_bg"], foreground=colors["mint_text"], padding=(12, 7), font=self._font(9, "bold"))
+        # 状态胶囊：绿色表示在线/可用，红色表示暂停/异常
+        style.configure("MicOnline.TLabel", background=colors["success_bg"], foreground=colors["success"], padding=(12, 7), font=self._font(9, "bold"))
         style.configure("MicOffline.TLabel", background=colors["danger_bg"], foreground=colors["danger"], padding=(12, 7), font=self._font(9, "bold"))
         style.configure("Engine.TLabel", background=colors["surface"], foreground=colors["text"], padding=(12, 7), font=self._font(9))
 
@@ -367,7 +454,7 @@ class CapsWriterManager(tk.Tk):
         style.map(
             "TButton",
             background=[("disabled", colors["panel"]), ("pressed", colors["surface_alt"]), ("active", colors["hover"])],
-            foreground=[("disabled", colors["subtle"]), ("active", colors["text"])],
+            foreground=[("disabled", colors["subtle"]), ("active", hover_fg)],
             bordercolor=[("active", colors["border_strong"])],
             lightcolor=[("active", colors["border_strong"])],
             darkcolor=[("active", colors["border_strong"])],
@@ -380,7 +467,7 @@ class CapsWriterManager(tk.Tk):
         style.map(
             "Card.TButton",
             background=[("disabled", colors["panel"]), ("pressed", colors["surface_alt"]), ("active", colors["hover"])],
-            foreground=[("disabled", colors["subtle"])],
+            foreground=[("disabled", colors["subtle"]), ("active", hover_fg)],
             bordercolor=[("active", colors["border_strong"])],
             lightcolor=[("active", colors["border_strong"])],
             darkcolor=[("active", colors["border_strong"])],
@@ -393,7 +480,7 @@ class CapsWriterManager(tk.Tk):
         style.map(
             "Ghost.TButton",
             background=[("disabled", colors["panel"]), ("pressed", colors["surface"]), ("active", colors["hover"])],
-            foreground=[("disabled", colors["subtle"]), ("active", colors["text"])],
+            foreground=[("disabled", colors["subtle"]), ("active", hover_fg)],
         )
         style.configure(
             "Collapsible.TButton", background=colors["panel"], foreground=colors["mint_text"],
@@ -402,7 +489,7 @@ class CapsWriterManager(tk.Tk):
         )
         style.map(
             "Collapsible.TButton",
-            background=[("pressed", colors["surface"]), ("active", colors["surface"])],
+            background=[("pressed", colors["surface_alt"]), ("active", colors["surface"])],
             foreground=[("active", colors["mint_hover"])],
         )
         style.configure(
@@ -430,7 +517,8 @@ class CapsWriterManager(tk.Tk):
         style.map(
             "InputPaused.TButton",
             background=[("pressed", colors["danger_pressed"]), ("active", colors["danger"])],
-            foreground=[("active", colors["ink"])],
+            foreground=[("pressed", colors["ink"]), ("active", colors["ink"])],
+            bordercolor=[("pressed", colors["danger_pressed"]), ("active", colors["danger"])],
         )
         style.configure(
             "Danger.TButton", background=colors["panel"], foreground=colors["danger"], bordercolor=colors["border"],
@@ -439,8 +527,11 @@ class CapsWriterManager(tk.Tk):
         )
         style.map(
             "Danger.TButton",
-            background=[("disabled", colors["panel"]), ("active", colors["danger_bg"])],
-            foreground=[("disabled", colors["subtle"]), ("active", colors["danger_hover"])],
+            background=[("disabled", colors["panel"]), ("pressed", colors["danger_bg"]), ("active", colors["danger_bg"])],
+            foreground=[("disabled", colors["subtle"]), ("pressed", colors["danger_hover"]), ("active", colors["danger_hover"])],
+            bordercolor=[("active", colors["danger"])],
+            lightcolor=[("active", colors["danger"])],
+            darkcolor=[("active", colors["danger"])],
         )
 
         # 输入、下拉、表格
@@ -450,10 +541,11 @@ class CapsWriterManager(tk.Tk):
         )
         style.map(
             "TEntry",
+            fieldbackground=[("disabled", colors["panel"])],
+            foreground=[("disabled", colors["subtle"])],
             bordercolor=[("focus", colors["mint"])],
             lightcolor=[("focus", colors["mint"])],
             darkcolor=[("focus", colors["mint"])],
-            fieldbackground=[("disabled", colors["panel"])],
         )
         style.configure(
             "TCombobox", fieldbackground=colors["surface"], background=colors["surface_alt"],
@@ -463,56 +555,73 @@ class CapsWriterManager(tk.Tk):
         style.map(
             "TCombobox",
             fieldbackground=[("readonly", colors["surface"]), ("disabled", colors["panel"])],
-            foreground=[("readonly", colors["text"])],
+            foreground=[("readonly", colors["text"]), ("disabled", colors["subtle"])],
+            background=[("active", colors["hover"]), ("pressed", colors["surface_alt"])],
             selectbackground=[("readonly", colors["selection"])],
-            selectforeground=[("readonly", colors["text"])],
+            selectforeground=[("readonly", selected_fg)],
+            arrowcolor=[("active", colors["mint_hover"]), ("pressed", colors["mint_pressed"])],
             bordercolor=[("focus", colors["mint"])],
+            lightcolor=[("focus", colors["mint"])],
+            darkcolor=[("focus", colors["mint"])],
         )
         style.configure(
-            "Treeview", background=colors["panel"], fieldbackground=colors["panel"], foreground=colors["text"],
+            "Treeview", background=colors["surface"], fieldbackground=colors["surface"], foreground=colors["text"],
             bordercolor=colors["border"], borderwidth=1, relief="flat", rowheight=32, font=self._font(10),
         )
         style.map(
             "Treeview",
             background=[("selected", colors["selection"])],
-            foreground=[("selected", colors["white"])],
+            foreground=[("selected", selected_fg)],
         )
         style.configure(
             "Treeview.Heading", background=colors["surface_alt"], foreground=colors["muted"], relief="flat",
             font=self._font(9, "bold"), padding=(8, 8),
         )
-        style.map("Treeview.Heading", background=[("active", colors["hover"])], foreground=[("active", colors["text"])])
+        style.map(
+            "Treeview.Heading",
+            background=[("active", colors["hover"])],
+            foreground=[("active", hover_fg)],
+        )
         style.layout("Flat.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         style.configure(
-            "Flat.Treeview", background=colors["panel"], fieldbackground=colors["panel"], foreground=colors["text"],
+            "Flat.Treeview", background=colors["surface"], fieldbackground=colors["surface"], foreground=colors["text"],
             bordercolor=colors["border"], borderwidth=1, relief="flat", rowheight=32, font=self._font(10),
         )
         style.map(
             "Flat.Treeview",
             background=[("selected", colors["selection"])],
-            foreground=[("selected", colors["white"])],
+            foreground=[("selected", selected_fg)],
         )
         style.configure(
             "Flat.Treeview.Heading", background=colors["surface_alt"], foreground=colors["muted"], relief="flat",
             font=self._font(9, "bold"), padding=(8, 8),
         )
-        style.map("Flat.Treeview.Heading", background=[("active", colors["hover"])], foreground=[("active", colors["text"])])
+        style.map(
+            "Flat.Treeview.Heading",
+            background=[("active", colors["hover"])],
+            foreground=[("active", hover_fg)],
+        )
 
         # 兼容旧控件样式，保持历史界面代码与测试可继续工作
         style.configure("TNotebook", background=colors["background"], borderwidth=0, tabmargins=(0, 0, 0, 0))
-        style.configure("TNotebook.Tab", background=colors["surface"], foreground=colors["muted"], padding=(13, 7), borderwidth=0, relief="flat")
-        style.map("TNotebook.Tab", background=[("selected", colors["panel"]), ("active", colors["hover"])], foreground=[("selected", colors["text"]), ("active", colors["text"])])
+        style.configure("TNotebook.Tab", background=colors["surface_alt"], foreground=colors["muted"], padding=(13, 7), borderwidth=0, relief="flat")
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", colors["surface"]), ("active", colors["hover"])],
+            foreground=[("selected", colors["text"]), ("active", hover_fg)],
+        )
         style.configure("TLabelframe", background=colors["background"], bordercolor=colors["border"], relief="flat", borderwidth=0)
         style.configure("TLabelframe.Label", background=colors["background"], foreground=colors["text"], font=self._font(10, "bold"))
         style.configure(
-            "TScrollbar", background=colors["surface_alt"], troughcolor=colors["background"],
-            bordercolor=colors["background"], lightcolor=colors["surface_alt"], darkcolor=colors["surface_alt"],
+            "TScrollbar", background=colors["border_strong"], troughcolor=colors["surface"],
+            bordercolor=colors["border"], lightcolor=colors["border_strong"], darkcolor=colors["border_strong"],
             arrowcolor=colors["muted"], relief="flat",
         )
         style.map(
             "TScrollbar",
-            background=[("active", colors["hover"]), ("pressed", colors["border_strong"])],
-            arrowcolor=[("active", colors["mint"])],
+            background=[("active", colors["mint"]), ("pressed", colors["mint_pressed"])],
+            arrowcolor=[("active", colors["ink"]), ("pressed", colors["ink"])],
+            bordercolor=[("active", colors["mint_pressed"])],
         )
         style.configure("TSeparator", background=colors["border"])
 
@@ -563,24 +672,55 @@ class CapsWriterManager(tk.Tk):
         self._apply_responsive_layout(860)
         self.bind("<Configure>", self._on_window_configure, add="+")
 
+    def _load_brand_icon_photo(self, size: int = BRAND_ICON_SIZE) -> Any | None:
+        """把统一应用图标缩成侧栏品牌徽标；读取或缩放失败时返回 None。"""
+        try:
+            from core.app_icon import load_tray_image
+
+            image = load_tray_image()
+        except Exception:
+            return None
+        if image is None:
+            return None
+        try:
+            try:
+                from PIL import Image
+
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                resized = image.resize((size, size), resample)
+            except (ImportError, AttributeError, TypeError):
+                resized = image.resize((size, size))
+            from PIL import ImageTk
+
+            return ImageTk.PhotoImage(resized)
+        except Exception:
+            return None
+
     def _build_sidebar(self) -> None:
         colors = self.colors
         sidebar = self._sidebar
         brand = tk.Frame(sidebar, background=colors["sidebar"])
-        brand.pack(fill="x", padx=10, pady=(16, 6))
+        brand.pack(fill="x", padx=12, pady=(18, 10))
         self._brand_row = brand
-        # 原创薄荷波形图标：五根高低不同的竖条，全部用画布绘制，不依赖图片资源。
-        self._brand_icon = tk.Canvas(
-            brand, width=20, height=20, background=colors["sidebar"],
-            highlightthickness=0, borderwidth=0,
+        # 品牌徽标统一使用应用紫色麦克风 ICO，缩到 26px 与品牌名并排。
+        self._brand_icon_image = self._load_brand_icon_photo()
+        brand_icon = tk.Label(
+            brand, background=colors["sidebar"], borderwidth=0, highlightthickness=0,
         )
-        self._brand_icon.pack(side="left", padx=(0, 5))
-        for x, height in ((0, 5), (4, 11), (8, 18), (12, 13), (16, 7)):
-            top = (20 - height) / 2
-            self._brand_icon.create_rectangle(x, top, x + 3, top + height, fill=colors["mint"], outline="")
+        if self._brand_icon_image is not None:
+            brand_icon.configure(
+                image=self._brand_icon_image, width=BRAND_ICON_SIZE, height=BRAND_ICON_SIZE,
+            )
+        else:
+            brand_icon.configure(
+                text="●", foreground=colors["mint"], font=self._font(12, "bold"),
+                width=2, anchor="center",
+            )
+        brand_icon.pack(side="left", padx=(0, 8))
+        self._brand_icon = brand_icon
         self.brand_label = tk.Label(
             brand, text="本地语音", background=colors["sidebar"], foreground=colors["text"],
-            font=self._font(10, "bold"), anchor="w",
+            font=self._font(11, "bold"), anchor="w",
         )
         self.brand_label.pack(side="left")
 
@@ -593,7 +733,7 @@ class CapsWriterManager(tk.Tk):
         )
         for key, label in nav_items:
             row = tk.Frame(sidebar, background=colors["sidebar"])
-            row.pack(fill="x", padx=6, pady=2)
+            row.pack(fill="x", padx=8, pady=3)
             indicator = tk.Frame(row, background=colors["sidebar"], width=3)
             indicator.pack(side="left", fill="y")
             button = RoundedButton(
@@ -610,7 +750,7 @@ class CapsWriterManager(tk.Tk):
             self._nav_buttons[key] = button
 
         self._sidebar_footer = tk.Frame(sidebar, background=colors["sidebar"])
-        self._sidebar_footer.pack(side="bottom", fill="x", padx=10, pady=(10, 14))
+        self._sidebar_footer.pack(side="bottom", fill="x", padx=12, pady=(12, 16))
         tk.Frame(self._sidebar_footer, background=colors["border"], height=1).pack(fill="x", pady=(0, 10))
         offline = tk.Frame(self._sidebar_footer, background=colors["sidebar"])
         offline.pack(fill="x")
@@ -625,16 +765,18 @@ class CapsWriterManager(tk.Tk):
 
     def _build_console_header(self) -> None:
         colors = self.colors
-        header = ttk.Frame(self._main, style="Header.TFrame", padding=(18, 12))
+        header = ttk.Frame(self._main, style="Header.TFrame", padding=(18, 14))
         header.pack(fill="x")
         header.columnconfigure(0, weight=1)
         self._header = header
         title_block = ttk.Frame(header, style="Header.TFrame")
-        title_block.grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.page_heading = ttk.Label(title_block, text="常用词", style="PageTitle.TLabel")
+        title_block.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.page_heading = ttk.Label(
+            title_block, text="常用词", style="PageTitle.TLabel", font=self._font(16, "bold"),
+        )
         self.page_heading.pack(anchor="w")
         self.page_subtitle = ttk.Label(title_block, text="", style="Subtitle.TLabel")
-        self.page_subtitle.pack(anchor="w", pady=(2, 0))
+        self.page_subtitle.pack(anchor="w", pady=(3, 0))
 
         actions = ttk.Frame(header, style="Header.TFrame")
         actions.grid(row=0, column=1, sticky="e")
@@ -650,12 +792,12 @@ class CapsWriterManager(tk.Tk):
             variant="card", style_name="Card.TButton", outer_bg=colors["panel"],
             font=self._font(9), radius=RADIUS_CONTROL, padx=12, pady=7,
         )
-        self._restart_button.pack(side="right", padx=(0, 8))
+        self._restart_button.pack(side="right", padx=(0, 10))
         self._refresh_input_toggle()
 
         # 首屏常驻真实麦克风与引擎状态，不依赖当前页面。
         self._status_strip = ttk.Frame(header, style="StatusStrip.TFrame")
-        self._status_strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self._status_strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         self._status_strip.columnconfigure(0, weight=1, uniform="status")
         self._status_strip.columnconfigure(1, weight=1, uniform="status")
         self.mic_status = RoundedLabel(
@@ -663,13 +805,13 @@ class CapsWriterManager(tk.Tk):
             colors=colors, outer_bg=colors["panel"], font=self._font(9, "bold"),
             radius=RADIUS_STATUS, padx=12, pady=7,
         )
-        self.mic_status.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        self.mic_status.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.status = RoundedLabel(
             self._status_strip, text="正在启动…", style="Engine.TLabel",
             colors=colors, outer_bg=colors["panel"], font=self._font(9),
             radius=RADIUS_STATUS, padx=12, pady=7,
         )
-        self.status.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        self.status.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
     def _track_wrap(self, label: Any, inset: int = 0) -> Any:
         """登记需要随窗口宽度调整自动换行的说明文字。"""
@@ -682,6 +824,7 @@ class CapsWriterManager(tk.Tk):
 
     def _paint_nav(self) -> None:
         colors = self.colors
+        hover_fg = self._hover_foreground
         for key, button in self._nav_buttons.items():
             selected = key == self._current_page
             hovered = key == self._hovered_page
@@ -689,16 +832,19 @@ class CapsWriterManager(tk.Tk):
                 bg = colors["mint_bg"]
                 fg = colors["mint_text"]
                 active_bg = colors["mint_bg"]
+                active_fg = colors["mint_text"]
             elif hovered:
                 bg = colors["hover"]
-                fg = colors["text"]
+                fg = hover_fg
                 active_bg = colors["hover"]
+                active_fg = hover_fg
             else:
                 bg = colors["sidebar"]
                 fg = colors["muted"]
                 active_bg = colors["hover"]
+                active_fg = hover_fg
             button.configure(
-                background=bg, foreground=fg, activebackground=active_bg, activeforeground=fg,
+                background=bg, foreground=fg, activebackground=active_bg, activeforeground=active_fg,
             )
             self._nav_rows[key].configure(background=bg)
             self._nav_indicators[key].configure(background=colors["mint"] if selected else bg)
@@ -723,14 +869,28 @@ class CapsWriterManager(tk.Tk):
         side_width = sidebar_width(mode)
         self._sidebar.configure(width=side_width)
         nav_size = 9 if mode == "narrow" else 10
+        nav_padx = 10 if mode == "narrow" else 12
         for button in self._nav_buttons.values():
-            button.configure(font=self._font(nav_size))
+            button.configure(font=self._font(nav_size), padx=nav_padx)
         brand_label = getattr(self, "brand_label", None)
         if brand_label is not None:
-            brand_label.configure(font=self._font(9 if mode == "narrow" else 10, "bold"))
+            brand_label.configure(font=self._font(10 if mode == "narrow" else 11, "bold"))
         brand_row = getattr(self, "_brand_row", None)
         if brand_row is not None:
-            brand_row.pack_configure(padx=8 if mode == "narrow" else 10, pady=(16 if mode == "wide" else 12, 6))
+            brand_row.pack_configure(
+                padx=8 if mode == "narrow" else 12,
+                pady=(14, 8) if mode == "narrow" else (18, 10),
+            )
+        nav_row_padx = 4 if mode == "narrow" else 8
+        nav_row_pady = 2 if mode == "narrow" else 3
+        for row in getattr(self, "_nav_rows", {}).values():
+            row.pack_configure(padx=nav_row_padx, pady=nav_row_pady)
+        sidebar_footer = getattr(self, "_sidebar_footer", None)
+        if sidebar_footer is not None:
+            sidebar_footer.pack_configure(
+                padx=8 if mode == "narrow" else 12,
+                pady=(10, 12) if mode == "narrow" else (12, 16),
+            )
         footer_detail = getattr(self, "_sidebar_footer_detail", None)
         if footer_detail is not None:
             if mode == "narrow":
@@ -739,7 +899,7 @@ class CapsWriterManager(tk.Tk):
                 footer_detail.pack(fill="x", padx=14, pady=(3, 0))
         if hasattr(self, "_header"):
             header_pad = 18 if mode == "wide" else 12
-            self._header.configure(padding=(header_pad, 12 if mode == "wide" else 10))
+            self._header.configure(padding=(header_pad, 14 if mode == "wide" else 12))
         if hasattr(self, "_page_host"):
             self._page_host.configure(padding=page_padding(mode))
         pad_x = page_padding(mode)[0]
@@ -765,8 +925,12 @@ class CapsWriterManager(tk.Tk):
 
     def _bind_tree_hover(self, table: ttk.Treeview) -> None:
         """Treeview 行悬停高亮与斑马纹，鼠标移出后恢复。"""
-        table.tag_configure("cw_alt", background=self.colors["row_alt"])
-        table.tag_configure("cw_hover", background=self.colors["hover"])
+        table.tag_configure(
+            "cw_alt", background=self.colors["row_alt"], foreground=self.colors["text"],
+        )
+        table.tag_configure(
+            "cw_hover", background=self.colors["hover"], foreground=self._hover_foreground,
+        )
         table.bind("<Motion>", lambda event, widget=table: self._on_tree_motion(widget, event), add="+")
         table.bind("<Leave>", lambda _event, widget=table: self._clear_tree_hover(widget), add="+")
 
@@ -824,7 +988,7 @@ class CapsWriterManager(tk.Tk):
             self.page_subtitle.configure(text=subtitle)
             if subtitle:
                 if not self.page_subtitle.winfo_manager():
-                    self.page_subtitle.pack(anchor="w", pady=(2, 0))
+                    self.page_subtitle.pack(anchor="w", pady=(3, 0))
             else:
                 self.page_subtitle.pack_forget()
         if page == "recent" and hasattr(self, "recent_page"):
@@ -844,7 +1008,7 @@ class CapsWriterManager(tk.Tk):
         )
         card_panel.pack(fill="both", expand=True)
         card = card_panel.body
-        ttk.Label(card, text="按键绑定", style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(card, text="按键绑定", style="CardTitle.TLabel", font=self._font(16, "bold")).pack(anchor="w")
         ttk.Label(card, text="保存后立即热更新，无需重启输入引擎。", style="CardSubtitle.TLabel").pack(anchor="w", pady=(2, 8))
 
         columns = ("key", "type", "hold", "suppress", "enabled")
@@ -967,11 +1131,11 @@ class CapsWriterManager(tk.Tk):
         self._article_panel = article_panel
         article = article_panel.body
         article.columnconfigure(0, weight=1)
-        ttk.Label(article, text="从文章找低频候选词", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(article, text="从文章找低频候选词", style="CardTitle.TLabel", font=self._font(16, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(article, text="粘贴文章，提取只出现一次的词。", style="CardSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 8))
         self.article_text = tk.Text(
             article, height=10, width=32, wrap="word", background=colors["surface"], foreground=colors["text"],
-            insertbackground=colors["mint"], selectbackground=colors["selection"], selectforeground=colors["white"],
+            insertbackground=colors["mint"], selectbackground=colors["selection"], selectforeground=self._selected_foreground,
             relief="flat", borderwidth=0, highlightthickness=1, highlightbackground=colors["border"],
             highlightcolor=colors["mint"], font=self._font(10),
         )
@@ -991,7 +1155,7 @@ class CapsWriterManager(tk.Tk):
         ).pack(side="right")
         self.candidates = tk.Listbox(
             article, selectmode="extended", height=10, background=colors["surface"], foreground=colors["text"],
-            selectbackground=colors["selection"], selectforeground=colors["white"], relief="flat", borderwidth=0,
+            selectbackground=colors["selection"], selectforeground=self._selected_foreground, relief="flat", borderwidth=0,
             highlightthickness=1, highlightbackground=colors["border"], highlightcolor=colors["mint"],
             font=self._font(10), activestyle="none",
         )
@@ -1031,12 +1195,17 @@ class CapsWriterManager(tk.Tk):
 
     def _paint_word_nav(self) -> None:
         colors = self.colors
+        hover_fg = self._hover_foreground
         for key, button in self._word_nav_buttons.items():
             selected = key == self._current_word_page
             hovered = key == self._word_hover
             bg = colors["mint_bg"] if selected else (colors["hover"] if hovered else colors["surface"])
-            fg = colors["mint_text"] if selected else (colors["text"] if hovered else colors["muted"])
-            button.configure(background=bg, foreground=fg, activebackground=bg if selected else colors["hover"], activeforeground=fg)
+            fg = colors["mint_text"] if selected else (hover_fg if hovered else colors["muted"])
+            active_bg = colors["mint_bg"] if selected else colors["hover"]
+            active_fg = colors["mint_text"] if selected else hover_fg
+            button.configure(
+                background=bg, foreground=fg, activebackground=active_bg, activeforeground=active_fg,
+            )
 
     def _refresh_word_heading(self) -> None:
         if not hasattr(self, "page_heading") or getattr(self, "_current_page", None) != "words":
@@ -1820,7 +1989,7 @@ class CapsWriterManager(tk.Tk):
         )
         panel.pack(fill="both", expand=True)
         card = panel.body
-        ttk.Label(card, text="转换词规则", style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(card, text="转换词规则", style="CardTitle.TLabel", font=self._font(16, "bold")).pack(anchor="w")
         ttk.Label(card, text="按规则把识别结果替换为指定文字；保留原注释，仅修改规则行。", style="CardSubtitle.TLabel").pack(anchor="w", pady=(2, 8))
 
         self.rule_search = tk.StringVar()
@@ -1900,7 +2069,7 @@ class CapsWriterManager(tk.Tk):
         startup_panel.pack(fill="x")
         card = startup_panel.body
         ttk.Label(card, text="01  /  启动", style="AccentText.TLabel").pack(anchor="w")
-        ttk.Label(card, text="随系统启动", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(card, text="随系统启动", style="CardTitle.TLabel", font=self._font(16, "bold")).pack(anchor="w", pady=(6, 0))
         self.startup_detail = ttk.Label(card, text="", style="CardHint.TLabel", anchor="w", justify="left")
         self.startup_detail.pack(anchor="w", pady=(5, 12))
         self._track_wrap(self.startup_detail, 100)
@@ -1919,7 +2088,7 @@ class CapsWriterManager(tk.Tk):
         update_panel.pack(fill="x", pady=(12, 0))
         update_card = update_panel.body
         ttk.Label(update_card, text="02  /  更新", style="AccentText.TLabel").pack(anchor="w")
-        ttk.Label(update_card, text="软件更新", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(update_card, text="软件更新", style="CardTitle.TLabel", font=self._font(16, "bold")).pack(anchor="w", pady=(6, 0))
         self.update_detail = ttk.Label(update_card, text="", style="CardHint.TLabel", anchor="w", justify="left")
         self.update_detail.pack(anchor="w", pady=(5, 12))
         self._track_wrap(self.update_detail, 100)
@@ -2106,20 +2275,27 @@ class CapsWriterManager(tk.Tk):
         card = panel.body
         log_container = tk.Frame(card, background=colors["panel"])
         log_container.pack(fill="both", expand=True)
+        log_bg = colors.get("log_bg", colors["surface"])
+        try:
+            if _hex_luminance(log_bg) < 0.8:
+                log_bg = colors["surface"]
+        except (TypeError, ValueError):
+            log_bg = colors["surface"]
         self.log_view = tk.Text(
-            log_container, wrap="none", state="disabled", font=self._font(9, mono=True), background=colors["log_bg"],
+            log_container, wrap="none", state="disabled", font=self._font(9, mono=True), background=log_bg,
             foreground=colors["text"], insertbackground=colors["mint"], selectbackground=colors["selection"],
-            selectforeground=colors["white"], relief="flat", borderwidth=0, highlightthickness=1,
+            selectforeground=self._selected_foreground, relief="flat", borderwidth=0, highlightthickness=1,
             highlightbackground=colors["border"], highlightcolor=colors["border"],
         )
         self.log_view.tag_configure("log_error", foreground=colors["danger"])
         self.log_view.tag_configure("log_warning", foreground=colors["warning"])
         self.log_view.tag_configure("log_info", foreground=colors["mint_text"])
         self.log_view.tag_configure("log_debug", foreground=colors["subtle"])
-        self.log_view.tag_configure("log_section", foreground="#C7B3F5", font=self._font(9, "bold", mono=True))
+        self.log_view.tag_configure("log_section", foreground=colors["mint"], font=self._font(9, "bold", mono=True))
         scrollbar_options = {
-            "background": colors["surface_alt"], "activebackground": colors["hover"],
-            "troughcolor": colors["log_bg"], "relief": "flat", "borderwidth": 0,
+            "background": colors["border_strong"], "activebackground": colors["mint_hover"],
+            "troughcolor": log_bg, "relief": "flat", "borderwidth": 0,
+            "highlightbackground": colors["border"], "highlightcolor": colors["border"],
             "highlightthickness": 0, "elementborderwidth": 0,
         }
         vertical_scrollbar = tk.Scrollbar(log_container, orient="vertical", command=self.log_view.yview, **scrollbar_options)
@@ -2208,22 +2384,154 @@ class CapsWriterManager(tk.Tk):
         except OSError as exc:
             return f"无法读取 {path.name}: {exc}"
 
+    def _ensure_input_notice_state(self) -> dict[str, Any]:
+        """延迟补齐输入提示状态，兼容旧测试和轻量 Mock 管理器。"""
+        state = self.__dict__
+        state.setdefault("_input_notice_initialized", False)
+        state.setdefault("_input_notice_seen", [])
+        state.setdefault("_input_notice_seen_set", set())
+        state.setdefault("_input_notice_active", False)
+        state.setdefault("_input_notice_device_key", None)
+        state.setdefault("_input_notice_last_notified", None)
+        state.setdefault("_input_device", None)
+        state.setdefault("_input_device_key", _INPUT_NOTICE_UNSET)
+        return state
+
+    def _set_microphone_status(self, text: str, style: str) -> None:
+        """更新顶部设备状态条；界面销毁时不影响后台刷新。"""
+        try:
+            self.mic_status.configure(text=text, style=style)
+        except Exception:
+            pass
+
+    def _remember_input_marker(self, state: dict[str, Any], line: str) -> None:
+        seen = state["_input_notice_seen"]
+        seen_set = state["_input_notice_seen_set"]
+        seen.append(line)
+        seen_set.add(line)
+        while len(seen) > 200:
+            seen_set.discard(seen.pop(0))
+
+    def _process_input_log(self, client_log: str) -> None:
+        """利用现有日志刷新识别新产出的静音标记，首轮仅建立基线。"""
+        state = self._ensure_input_notice_state()
+        markers = input_log_markers(client_log)
+        if not state["_input_notice_initialized"]:
+            for line, _kind in markers:
+                self._remember_input_marker(state, line)
+            state["_input_notice_initialized"] = True
+            return
+        seen_set = state["_input_notice_seen_set"]
+        for line, kind in markers:
+            if line in seen_set:
+                continue
+            self._remember_input_marker(state, line)
+            if kind == "silent":
+                self._handle_input_silent()
+            else:
+                self._handle_input_signal()
+
+    def _query_input_device(self) -> dict[str, Any] | None:
+        try:
+            device = preferred_input_device()
+        except Exception:
+            return None
+        if not isinstance(device, dict) or not device:
+            return None
+        if int(device.get("max_input_channels", 1)) < 1:
+            return None
+        return dict(device)
+
+    def _resolve_notice_input_device(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        device = state.get("_input_device")
+        if isinstance(device, dict) and device:
+            return device
+        device = self._query_input_device()
+        if device is not None:
+            state["_input_device"] = device
+            state["_input_device_key"] = input_device_identity(device)
+        return device
+
+    def _handle_input_silent(self) -> None:
+        """静音标记：顶部状态显示醒目提示，并按 30 秒限频发托盘通知。"""
+        state = self._ensure_input_notice_state()
+        if not getattr(self, "input_enabled", True):
+            return
+        device = self._resolve_notice_input_device(state)
+        notice = input_silent_notice_text(device)
+        state["_input_notice_active"] = True
+        state["_input_notice_device_key"] = input_device_identity(device)
+        self._set_microphone_status(notice, "MicOffline.TLabel")
+        self._notify_input_silent(notice)
+
+    def _handle_input_signal(self) -> None:
+        """正常信号：自动清除静音提示并恢复当前设备状态。"""
+        state = self._ensure_input_notice_state()
+        state["_input_notice_active"] = False
+        state["_input_notice_device_key"] = None
+        if not getattr(self, "input_enabled", True):
+            self._set_microphone_status("收音：已临时关闭", "MicOffline.TLabel")
+            return
+        device = state.get("_input_device")
+        if not isinstance(device, dict) or not device:
+            device = self._resolve_notice_input_device(state)
+        if device:
+            self._set_microphone_status(microphone_status_text(device), "MicOnline.TLabel")
+        else:
+            self._set_microphone_status("麦克风：未连接（持续检查中）", "MicOffline.TLabel")
+
+    def _notify_input_silent(self, message: str) -> None:
+        """使用 pystray 气泡提示，不弹窗、不抢焦点；30 秒内最多一次。"""
+        state = self._ensure_input_notice_state()
+        icon = self.__dict__.get("_tray_icon")
+        notify = getattr(icon, "notify", None)
+        if not callable(notify):
+            return
+        now = time.monotonic()
+        last = state.get("_input_notice_last_notified")
+        if last is not None and now - last < _INPUT_NOTICE_COOLDOWN_SECONDS:
+            return
+        state["_input_notice_last_notified"] = now
+        try:
+            notify(message, "CapsWriter 麦克风提示")
+        except Exception:
+            pass
+
+    def _clear_input_notice(self, *, reset_device: bool = False) -> None:
+        state = self._ensure_input_notice_state()
+        state["_input_notice_active"] = False
+        state["_input_notice_device_key"] = None
+        if reset_device:
+            state["_input_device"] = None
+            state["_input_device_key"] = None
+
+    def _apply_input_device_status(self, device: dict[str, Any] | None) -> None:
+        """设备切换或断开时清除旧静音提示，否则按当前状态渲染。"""
+        state = self._ensure_input_notice_state()
+        new_key = input_device_identity(device)
+        previous_key = state.get("_input_device_key", _INPUT_NOTICE_UNSET)
+        if (previous_key is not _INPUT_NOTICE_UNSET and previous_key != new_key) or device is None:
+            state["_input_notice_active"] = False
+            state["_input_notice_device_key"] = None
+        state["_input_device"] = device
+        state["_input_device_key"] = new_key
+        if device is None:
+            self._set_microphone_status("麦克风：未连接（持续检查中）", "MicOffline.TLabel")
+        elif state["_input_notice_active"]:
+            self._set_microphone_status(input_silent_notice_text(device), "MicOffline.TLabel")
+        else:
+            self._set_microphone_status(microphone_status_text(device), "MicOnline.TLabel")
+
     def refresh_microphone_status(self) -> None:
         """独立显示默认输入设备；与客户端的 5 秒热插拔恢复相互独立。"""
         if not self.input_enabled:
-            self.mic_status.configure(text="收音：已临时关闭", style="MicOffline.TLabel")
+            self._clear_input_notice(reset_device=True)
+            self._set_microphone_status("收音：已临时关闭", "MicOffline.TLabel")
             if self.winfo_exists():
                 self.after(2000, self.refresh_microphone_status)
             return
-        try:
-            device = preferred_input_device()
-            if device is None:
-                raise sd.PortAudioError("未找到可用输入设备")
-            if device.get("max_input_channels", 0) < 1:
-                raise sd.PortAudioError("默认设备没有输入声道")
-            self.mic_status.configure(text=microphone_status_text(device), style="MicOnline.TLabel")
-        except Exception:
-            self.mic_status.configure(text="麦克风：未连接（持续检查中）", style="MicOffline.TLabel")
+        device = self._query_input_device()
+        self._apply_input_device_status(device)
         if self.winfo_exists():
             self.after(2000, self.refresh_microphone_status)
 
@@ -2276,6 +2584,7 @@ class CapsWriterManager(tk.Tk):
             self.log_view.configure(state="disabled")
         # 只有完整重绘成功后才提交快照；失败时下一轮必须重试同一内容。
         self._last_log_text = content
+        self._process_input_log(client_log)
 
     def copy_selected_log(self) -> None:
         try:
@@ -2712,6 +3021,7 @@ class CapsWriterManager(tk.Tk):
             with self._lifecycle_lock:
                 self._cancel_waiter_locked()
             self._stop_client()
+            self._clear_input_notice(reset_device=True)
             self.mic_status.configure(text="收音：已临时关闭", style="MicOffline.TLabel")
             self._set_engine_status("本机收音已临时关闭；识别服务和管理器仍在运行")
             return
