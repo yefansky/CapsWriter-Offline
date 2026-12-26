@@ -22,7 +22,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#OutputDir}
 OutputBaseFilename=CapsWriter-Offline-Setup
-SetupIconFile=..\assets\icon.ico
+SetupIconFile=..\assets\cw-voice.ico
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -31,11 +31,15 @@ RestartApplications=no
 UninstallDisplayIcon={app}\start_manager.exe
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 升级时热词与用户设置必须保留；通配先排除，再仅在目标不存在时安装默认文件。
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "hot.txt,hot-server.txt,hot-rule.txt,capswriter-settings.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\hot.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "{#SourceDir}\hot-server.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "{#SourceDir}\hot-rule.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{autoprograms}\CapsWriter Offline"; Filename: "{app}\start_manager.exe"; Parameters: "--restart"
-Name: "{autodesktop}\CapsWriter Offline"; Filename: "{app}\start_manager.exe"; Parameters: "--restart"; Tasks: desktopicon
+Name: "{autoprograms}\CapsWriter Offline"; Filename: "{app}\start_manager.exe"; Parameters: "--restart"; IconFilename: "{app}\assets\cw-voice.ico"
+Name: "{autodesktop}\CapsWriter Offline"; Filename: "{app}\start_manager.exe"; Parameters: "--restart"; IconFilename: "{app}\assets\cw-voice.ico"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "其他选项:"; Flags: checkedonce

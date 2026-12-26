@@ -79,6 +79,19 @@ hiddenimports += [
 hiddenimports += collect_submodules('pycaw')
 hiddenimports += collect_submodules('comtypes')
 
+# 客户端专属依赖：tkinter 和 cw_ui 不能加入服务端分析，避免把 UI 塞进 server。
+# build.spec 会把 core 作为外置源码复制到发行根目录；core.output_history 在冻结
+# 包中会被过滤掉，但这里显式声明可确保其 sqlite3 依赖被客户端收集。
+client_hiddenimports = hiddenimports + [
+    'sqlite3',
+    'tkinter',
+    'tkinter.messagebox',
+    'tkinter.simpledialog',
+    'tkinter.ttk',
+    'core.output_history',
+    'cw_ui',
+]
+
 # # 对所有模块用 .py 源码而非 .pyc（猴子补丁 _get_module_collection_mode）
 # import PyInstaller.building.build_main as _bm
 # _bm._get_module_collection_mode = lambda md, n, na=False: _bm._ModuleCollectionMode.PY
@@ -127,7 +140,7 @@ a_2 = Analysis(
     pathex=[],
     binaries=binaries,
     datas=datas,
-    hiddenimports=hiddenimports,
+    hiddenimports=client_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['build_hook.py'],
@@ -203,7 +216,7 @@ exe_1 = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets\\\\icon.ico'],
+    icon=['assets\\cw-voice.ico'],
     # 所有第三方依赖放入 internal 目录
     contents_directory='internal',
 )
@@ -223,7 +236,7 @@ exe_2 = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets\\\\icon.ico'],
+    icon=['assets\\cw-voice.ico'],
     # 所有第三方依赖放入 internal 目录
     contents_directory='internal',
 )

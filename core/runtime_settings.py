@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import json
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+if getattr(sys, "frozen", False):
+    # 单文件冻结时 __file__ 位于临时 _MEIPASS，配置和源码应读写 exe 所在目录。
+    ROOT_DIR = Path(sys.executable).resolve().parent
+else:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
 SETTINGS_PATH = ROOT_DIR / "capswriter-settings.json"
 
 DEFAULT_SETTINGS: dict[str, Any] = {

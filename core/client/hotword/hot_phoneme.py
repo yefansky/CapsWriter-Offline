@@ -16,6 +16,12 @@ from pathlib import Path
 from .algo_phoneme import get_phoneme_info, Phoneme
 from .rag_fast_batch import FastRAG
 from .algo_calc import fuzzy_substring_search_constrained
+from .text_guard import (
+    repair_registered_artifacts,
+    find_literal_spans,
+    overlaps_protected_span,
+)
+from .personal_match import PersonalMatcher, parse_hotword_text
 
 # 使用统一的 logger（从 __init__.py 导入）
 from . import logger
@@ -56,47 +62,39 @@ class PhonemeCorrector:
 
         self.hotwords: Dict[str, List[List[Phoneme]]] = {}
         self.blacklists: Dict[str, Set[str]] = {}
+        self.literal_targets: Tuple[str, ...] = ()
+        self._personal = PersonalMatcher()
         self.fast_rag = FastRAG(threshold=min(self.threshold, self.similar_threshold) - 0.1)
         self._lock = threading.Lock()
 
     def update_hotwords(self, hotword_text: str) -> int:
         """更新纠错热词库 (线程安全)"""
         start_time = time.time()
-        
-        # 预析取有效行
-        lines = [line.strip() for line in hotword_text.splitlines() if line.strip() and not line.strip().startswith('#')]
-        
+
+        parsed = parse_hotword_text(hotword_text)
+
         new_hotwords: Dict[str, List[List[Phoneme]]] = {}
         new_blacklists: Dict[str, Set[str]] = {}
-        for line in lines:
-            if '~~~' in line:
-                hotword_part, blacklist_part = line.split('~~~', 1)
-            else:
-                hotword_part, blacklist_part = line, ""
-
-            parts = [p.strip() for p in hotword_part.split('|') if p.strip()]
-            if not parts:
-                continue
-            target = parts[0]
-            
+        for target, group in parsed.items():
             phoneme_lists = []
-            for part in parts:
+            for part in (target, *group.aliases):
                 phons = get_phoneme_info(part)
                 if phons:
                     phoneme_lists.append(phons)
-            
-            blacklist_words = set(p.strip() for p in blacklist_part.split('|') if p.strip())
-            
             if phoneme_lists:
                 new_hotwords[target] = phoneme_lists
-                new_blacklists[target] = blacklist_words
-        
+                new_blacklists[target] = set(group.blacklist)
+
         with self._lock:
             self.hotwords = new_hotwords
             self.blacklists = new_blacklists
+            # 仅目标词字面（不含别名）用于保护完整词，别名仍需正常纠错
+            self.literal_targets = tuple(new_hotwords.keys())
+            # 分级匹配在 PersonalMatcher 中预编译索引，不再把所有词条灌入
+            # 同一个 0.85 模糊检索器。
+            self._personal.update(parsed)
             self.fast_rag = FastRAG(threshold=min(self.threshold, self.similar_threshold) - 0.1)
-            self.fast_rag.add_hotwords(new_hotwords)
-        
+
         logger.debug(f"PhonemeCorrector 已更新 {len(new_hotwords)} 个热词，耗时 {time.time() - start_time:.3f}s")
         return len(new_hotwords)
 
@@ -211,16 +209,17 @@ class PhonemeCorrector:
                 return True
         return False
 
-    def _resolve_and_replace(self, text: str, matches: List[MatchResult], window: int) -> Tuple[str, List[Tuple[str, float]], List[Tuple[str, float]]]:
+    def _resolve_and_replace(self, text: str, matches: List[MatchResult], window: int, protected_terms: Tuple[str, ...] = ()) -> Tuple[str, List[Tuple[str, float]], List[Tuple[str, float]]]:
         """冲突去重与文本替换"""
         # 分数优先 > 长度优先
         matches.sort(key=lambda x: (x.score, x.end - x.start), reverse=True)
-        
+
         final_matches = []
         all_matched_info = []
         occupied_ranges = []
 
         tokens = self._tokenize_semantic_words(text)
+        protected_spans = find_literal_spans(text, protected_terms)
 
         seen_hw_score = set()
         for m in matches:
@@ -229,7 +228,12 @@ class PhonemeCorrector:
                 seen_hw_score.add((m.hotword, m.score))
 
             if m.score < self.threshold: continue
-            
+
+            # 完整词保护：已加入热词库的正确词不允许被跨边界部分改写
+            if overlaps_protected_span(m.start, m.end, m.hotword, protected_spans):
+                logger.debug(f"匹配 '{text[m.start:m.end]}' -> '{m.hotword}' 跨越受保护完整词，跳过替换")
+                continue
+
             # 黑名单检测
             if self._is_blacklisted(text, m, tokens, window):
                 logger.debug(f"匹配 '{text[m.start:m.end]}' -> '{m.hotword}' 触发黑名单拦截，跳过替换")
@@ -264,37 +268,44 @@ class PhonemeCorrector:
             k: 返回上下文相关的前 k 个热词
             blacklist_window: 邻近黑名单窗口大小
         """
-        if not text or not self.hotwords:
+        if not text:
+            return CorrectionResult(text=text, matches=[], similars=[])
+
+        with self._lock:
+            personal = self._personal
+            literal_targets = self.literal_targets
+            blacklists = self.blacklists
+        if not literal_targets:
+            return CorrectionResult(text=text, matches=[], similars=[])
+
+        # 仅针对已登记常用词做保守的 ITN / 旧别名碎片修复
+        text, _ = repair_registered_artifacts(text, literal_targets)
+        if not text:
             return CorrectionResult(text=text, matches=[], similars=[])
 
         window = blacklist_window
 
-        # 1. 提取带位置信息的音素序列
-        input_phonemes = get_phoneme_info(text)
-        if not input_phonemes:
-            return CorrectionResult(text=text, matches=[], similars=[])
+        # 1. 旧别名：最长字面精确，优先于单独短词保护
+        text, alias_matches = personal.apply_aliases(text, blacklists, window)
 
-        # 2. 检索与匹配
-        with self._lock:
-            # 粗筛
-            fast_results = self.fast_rag.search(input_phonemes, top_k=0)
+        # 2. 分级匹配：中文 3+ 全长同音唯一 + 英文边界安全格式化
+        personal_matches, similars = personal.find_matches(text)
+        matches = [
+            MatchResult(m.start, m.end, m.score, m.target)
+            for m in personal_matches
+        ]
 
-            # 预处理输入 (转换为全能七元组：值, 语言, 字始, 字终, 是调, 始位, 终位)
-            try:
-                input_processed = [p.info for p in input_phonemes]
-            except Exception as e:
-                logger.error(f"[ERROR] Failed to build input_processed: {e}")
-                logger.error(f"[ERROR] input_phonemes details: {[(type(p), p) for p in input_phonemes[:5]]}")
-                raise
+        # 3. 冲突解决与替换（含完整词保护、黑名单、重叠处理）
+        new_text, final_hw_info, _all_hw_info = self._resolve_and_replace(
+            text, matches, window, literal_targets
+        )
 
-            # 精筛
-            matches, similars = self._find_matches(text, fast_results, input_processed)
-
-        # 3. 冲突解决与替换
-        new_text, final_hw_info, all_hw_info = self._resolve_and_replace(text, matches, window)
-        
-        # similars 已经是 [(origin, hw, score), ...] 的元组列表
-        return CorrectionResult(text=new_text, matches=final_hw_info, similars=similars[:k])
+        combined_matches = list(alias_matches) + list(final_hw_info)
+        return CorrectionResult(
+            text=new_text,
+            matches=combined_matches,
+            similars=similars[:k],
+        )
 
 
 if __name__ == "__main__":

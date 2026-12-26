@@ -9,6 +9,8 @@ from .mappings import common_units
 pattern = re.compile(rf"""(?ix)
 ([a-z]\s*)?
 (
+  (?![点比])
+  (?!(?<=[^零幺一二两三四五六七八九十百千万亿]点)一)
   (?:
     [正负]?
     (

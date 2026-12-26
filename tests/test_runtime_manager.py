@@ -60,13 +60,13 @@ class MicrophoneRecoveryTests(unittest.TestCase):
         self.addCleanup(logger_patcher.stop)
 
     def test_start_without_microphone_does_not_exit(self):
-        app = Mock(); app.state.stream = None
+        app = Mock(); app.state.recording = False; app.state.stream = None
         manager = AudioStreamManager(app)
         with patch("core.client.audio.stream.sd.query_devices", side_effect=Exception("no input")):
             self.assertIsNone(manager.start())
 
     def test_monitor_restarts_after_microphone_reappears(self):
-        app = Mock(); app.state.stream = None
+        app = Mock(); app.state.recording = False; app.state.stream = None
         manager = AudioStreamManager(app)
         manager._running = False
         manager._monitor_stop = Mock()
@@ -78,35 +78,20 @@ class MicrophoneRecoveryTests(unittest.TestCase):
         preferred.assert_called_once_with(refresh=True)
         manager.start.assert_called_once()
 
-    def test_local_session_excludes_stale_remote_audio_and_prefers_real_microphone(self):
-        devices = [
-            {"index": 1, "name": "远程音频", "hostapi": 0, "max_input_channels": 2},
-            {"index": 19, "name": "立体声混音 (Realtek Stereo Mix)", "hostapi": 3, "max_input_channels": 2},
-            {"index": 21, "name": "麦克风 (Realtek HD Audio Mic input)", "hostapi": 3, "max_input_channels": 2},
-        ]
+    def test_missing_system_default_does_not_choose_another_microphone(self):
         with (
-            patch("core.client.audio.devices.is_remote_session", return_value=False),
-            patch("core.client.audio.devices.sd.query_devices", side_effect=[devices[0], devices]),
+            patch("core.client.audio.devices.windows_default_input", return_value=("missing", "Missing Mic")),
+            patch("core.client.audio.devices.sd.query_hostapis", return_value=[{"name": "Windows WASAPI"}]),
+            patch("core.client.audio.devices.sd.query_devices", return_value=[{"index": 1, "name": "Other Mic", "hostapi": 0, "max_input_channels": 2}]),
         ):
-            candidates = input_candidates(refresh_if_empty=False)
-        self.assertEqual([device["index"] for device in candidates], [21])
-        self.assertTrue(is_remote_input(devices[0]))
-        self.assertTrue(is_unsuitable_input(devices[1]))
+            self.assertEqual(input_candidates(refresh_if_empty=False), [])
 
-    def test_remote_session_does_not_fall_back_to_stereo_mix(self):
-        devices = [
-            {"index": 0, "name": "立体声混音 (Realtek Stereo Mix)", "hostapi": 3, "max_input_channels": 2},
-            {"index": 2, "name": "Microsoft Sound Mapper - Input", "hostapi": 0, "max_input_channels": 2},
-        ]
-        with (
-            patch("core.client.audio.devices.is_remote_session", return_value=True),
-            patch("core.client.audio.devices.sd.query_devices", side_effect=[devices[0], devices]),
-        ):
-            candidates = input_candidates(refresh_if_empty=False)
-        self.assertEqual(candidates, [])
+    def test_no_system_default_does_not_fall_back_to_stereo_mix(self):
+        with patch("core.client.audio.devices.windows_default_input", side_effect=RuntimeError("no default")):
+            self.assertEqual(input_candidates(refresh_if_empty=False), [])
 
     def test_reconnected_capture_endpoint_reopens_once_for_duplicate_notifications(self):
-        app = Mock(); app.state.stream = None; app.state.recording = False
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.state.recording = False
         manager = AudioStreamManager(app)
         manager._endpoint_watcher = Mock()
         manager._endpoint_watcher.is_capture_endpoint.return_value = True
@@ -125,7 +110,7 @@ class MicrophoneRecoveryTests(unittest.TestCase):
         self.assertEqual(manager._confirmed_capture_reconnects, set())
 
     def test_reconnect_waits_for_current_recording_then_reopens_once(self):
-        app = Mock(); app.state.stream = None; app.state.recording = True
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.state.recording = True
         manager = AudioStreamManager(app)
         manager._endpoint_watcher = Mock()
         manager._endpoint_watcher.is_capture_endpoint.return_value = True
@@ -142,7 +127,7 @@ class MicrophoneRecoveryTests(unittest.TestCase):
         manager.reopen.assert_called_once()
 
     def test_render_endpoint_arrival_does_not_reopen_microphone(self):
-        app = Mock(); app.state.stream = None; app.state.recording = False
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.state.recording = False
         manager = AudioStreamManager(app)
         manager._endpoint_watcher = Mock()
         manager._endpoint_watcher.is_capture_endpoint.return_value = False
@@ -156,7 +141,7 @@ class MicrophoneRecoveryTests(unittest.TestCase):
         self.assertEqual(manager._pending_reconnects, {})
 
     def test_offline_then_active_creates_a_new_reconnect_generation(self):
-        app = Mock(); app.state.stream = None; app.state.recording = False
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.state.recording = False
         manager = AudioStreamManager(app)
         manager._endpoint_watcher = Mock()
         manager._endpoint_watcher.is_capture_endpoint.return_value = True
@@ -179,20 +164,46 @@ class MicrophoneRecoveryTests(unittest.TestCase):
 
         self.assertEqual(manager.reopen.call_count, 2)
 
-    def test_remote_session_keeps_remote_audio_as_default(self):
-        devices = [
-            {"index": 1, "name": "Remote Audio", "hostapi": 0, "max_input_channels": 2},
-            {"index": 21, "name": "Microphone (Realtek)", "hostapi": 3, "max_input_channels": 2},
-        ]
+    def test_three_empty_results_request_reopen_after_recording(self):
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.state.recording = False
+        manager = AudioStreamManager(app)
+        manager._running = True
+        manager._monitor_stop = Mock()
+        manager._monitor_stop.is_set.side_effect = [False, False, True]
+        manager._monitor_wake = Mock()
+        manager.reopen = Mock()
+
+        manager.observe_recognition_result("")
+        manager.observe_recognition_result("  ")
+        manager.observe_recognition_result("")
+        manager._monitor_devices()
+
+        manager.reopen.assert_called_once()
+
+
+    def test_non_empty_result_resets_empty_result_watchdog(self):
+        app = Mock(); app.state.recording = False; app.state.stream = None
+        manager = AudioStreamManager(app)
+
+        manager.observe_recognition_result("")
+        manager.observe_recognition_result("")
+        manager.observe_recognition_result("恢复正常")
+        manager.observe_recognition_result("")
+
+        self.assertEqual(manager._consecutive_empty_results, 1)
+        self.assertIsNone(manager._pending_reopen_reason)
+
+
+    def test_remote_system_default_is_selected(self):
         with (
-            patch("core.client.audio.devices.is_remote_session", return_value=True),
-            patch("core.client.audio.devices.sd.query_devices", side_effect=[devices[0], devices]),
+            patch("core.client.audio.devices.windows_default_input", return_value=("rdp", "Remote Audio")),
+            patch("core.client.audio.devices.sd.query_hostapis", return_value=[{"name": "Windows WASAPI"}]),
+            patch("core.client.audio.devices.sd.query_devices", return_value=[{"index": 1, "name": "Remote Audio", "hostapi": 0, "max_input_channels": 2}]),
         ):
-            candidates = input_candidates(refresh_if_empty=False)
-        self.assertEqual(candidates[0]["index"], 1)
+            self.assertEqual(input_candidates(refresh_if_empty=False)[0]["index"], 1)
 
     def test_monitor_reopens_when_login_session_changes(self):
-        app = Mock(); app.state.stream = None
+        app = Mock(); app.state.recording = False; app.state.stream = None
         manager = AudioStreamManager(app)
         manager._remote_session = True
         manager._monitor_stop = Mock()
@@ -203,24 +214,47 @@ class MicrophoneRecoveryTests(unittest.TestCase):
             manager._monitor_devices()
         manager.reopen.assert_called_once()
 
-    def test_start_falls_back_when_first_candidate_cannot_open(self):
-        app = Mock(); app.state.stream = None; app.managed = True
+    def test_start_opens_system_endpoint_with_sample_rate_conversion(self):
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.managed = True
+        manager = AudioStreamManager(app)
+        device = {"index": 8, "name": "Default Mic", "hostapi": 0, "max_input_channels": 2, "endpoint_id": "mic-id"}
+        with (
+            patch("core.client.audio.stream.input_candidates", return_value=[device]),
+            patch("core.client.audio.stream.sd.WasapiSettings") as settings,
+            patch("core.client.audio.stream.sd.InputStream") as factory,
+        ):
+            self.assertIs(manager.start(), factory.return_value)
+        settings.assert_called_once_with(auto_convert=True)
+        self.assertEqual(factory.call_args.kwargs["device"], 8)
+        self.assertEqual(factory.call_args.kwargs["samplerate"], 48000)
+        self.assertEqual(manager._device_identity, (8, "Default Mic", 0, "mic-id"))
+
+    def test_start_never_falls_back_when_default_cannot_open(self):
+        app = Mock(); app.state.recording = False; app.state.stream = None; app.managed = True
         manager = AudioStreamManager(app)
         candidates = [
-            {"index": 8, "name": "Unavailable Mic", "hostapi": 0, "max_input_channels": 2},
-            {"index": 9, "name": "Working Mic", "hostapi": 0, "max_input_channels": 1},
+            {"index": 8, "name": "Default Mic", "hostapi": 0, "max_input_channels": 2},
+            {"index": 9, "name": "Other Mic", "hostapi": 0, "max_input_channels": 1},
         ]
-        working_stream = Mock()
         with (
             patch("core.client.audio.stream.input_candidates", return_value=candidates),
-            patch(
-                "core.client.audio.stream.sd.InputStream",
-                side_effect=[sd.PortAudioError("device unavailable"), working_stream],
-            ) as input_stream,
+            patch("core.client.audio.stream.sd.InputStream", side_effect=sd.PortAudioError("unavailable")) as factory,
         ):
-            self.assertIs(manager.start(), working_stream)
-        self.assertEqual(input_stream.call_count, 2)
-        self.assertEqual(manager._device_identity, (9, "Working Mic", 0))
+            self.assertIsNone(manager.start())
+        self.assertEqual(factory.call_count, 1)
+        self.assertFalse(manager._running)
+
+    def test_default_change_waits_until_recording_ends(self):
+        app = Mock(); app.state.recording = True
+        manager = AudioStreamManager(app)
+        manager._monitor_stop = Mock()
+        manager._monitor_stop.is_set.side_effect = [False, False, True]
+        manager._monitor_wake = Mock()
+        manager.reopen = Mock()
+        with patch("core.client.audio.stream.preferred_input_device") as preferred:
+            manager._monitor_devices()
+        preferred.assert_not_called()
+        manager.reopen.assert_not_called()
 
     def test_windows_endpoint_watcher_registers_and_forwards_events(self):
         events = []
@@ -417,16 +451,36 @@ class MicrophoneStatusTests(unittest.TestCase):
 
 class ManagedProcessTreeTests(unittest.TestCase):
     def test_stopping_managed_process_ends_its_windows_process_tree(self):
-        process = Mock()
-        process.pid = 43210
-        process.poll.return_value = None
+        from core.process_lifecycle import WindowsJob
+
+        # Job 路径：终止并关闭 Job，不等待、不按 PID 调 taskkill。
+        job = WindowsJob(12345)
+        job_process = Mock()
+        job_process.pid = 43210
+        job_process._cw_job = job
+        with (
+            patch("start_manager.subprocess.run") as taskkill,
+            patch.object(WindowsJob, "terminate", return_value=True) as terminate,
+        ):
+            stop_managed_process_tree(job_process)
+        terminate.assert_called_once_with()
+        self.assertTrue(job._closed)
+        self.assertEqual(job._handle, 0)
+        self.assertFalse(hasattr(job_process, "_cw_job"))
+        taskkill.assert_not_called()
+        job_process.wait.assert_not_called()
+        job_process.kill.assert_not_called()
+
+        # 回退路径：句柄不可用时直接结束进程，仍不用 taskkill 或固定等待。
+        fallback = Mock()
+        fallback.pid = 43210
+        fallback._handle = 0
+        fallback.poll.return_value = None
         with patch("start_manager.subprocess.run") as taskkill:
-            stop_managed_process_tree(process)
-        taskkill.assert_called_once_with(
-            ["taskkill", "/PID", "43210", "/T", "/F"], capture_output=True, check=False,
-        )
-        process.wait.assert_called_once_with(timeout=4)
-        process.kill.assert_not_called()
+            stop_managed_process_tree(fallback)
+        fallback.kill.assert_called_once_with()
+        taskkill.assert_not_called()
+        fallback.wait.assert_not_called()
 
     def test_detects_running_local_server_before_starting_another(self):
         with patch("start_manager.socket.create_connection") as connect:

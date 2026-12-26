@@ -11,12 +11,19 @@ hiddenimports = [
     # attributes and omit these stdlib submodules from the frozen bundle.
     # Keep the manager's Tk dependencies explicit because target machines do
     # not have the build machine's Python installation as a fallback.
+    'sqlite3',
+    'tkinter',
     'tkinter.messagebox',
     'tkinter.simpledialog',
     'tkinter.ttk',
+    # cw_ui 会被打包进单文件管理器；core 在下方仍作为外置源码保留，
+    # 但分析 core.output_history 可确保 sqlite3 依赖进入管理器包。
+    'cw_ui',
+    'core.output_history',
     'sounddevice',
     'pynput',
     'pystray',
+    'psutil',
     'PIL',
     'PIL.Image',
 ]
@@ -69,5 +76,5 @@ exe = EXE(
     strip=False,
     upx=True,
     console=False,
-    icon=['assets\\icon.ico'],
+    icon=['assets\\cw-voice.ico'],
 )

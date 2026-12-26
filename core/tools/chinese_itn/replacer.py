@@ -22,6 +22,16 @@ def _all_numeric(tokens):
     return all(t.type in _BASIC_NUMERIC_TYPES for t in tokens)
 
 
+def _has_valid_decimal_layout(tokens):
+    """纯数字序列中的小数点必须位于两段数字之间，且不能连续出现。"""
+    if not tokens or tokens[0].type == 'DOT' or tokens[-1].type == 'DOT':
+        return False
+    return all(
+        tokens[i].type != 'DOT' or tokens[i - 1].type != 'DOT'
+        for i in range(1, len(tokens))
+    )
+
+
 def _reduce_binary_op(tokens, sep_type, fmt):
     """规约二元分隔表达式（分数、比值共用）"""
     indices = [i for i, t in enumerate(tokens) if t.type == sep_type]
@@ -215,6 +225,8 @@ def try_reduce_numerical(tokens, original_text):
 
     # 纯数字解析 (不含十百千万亿的大数流)
     if all(t.type in ('DIGIT', 'ZERO', 'DOT') for t in stripped_tokens):
+        if not _has_valid_decimal_layout(stripped_tokens):
+            return None
         return convert_pure_num(original_text)
 
     # 通用 parse_sequence 规约
@@ -250,6 +262,12 @@ def replace(match):
     elif (_UNIT_CHARS.issuperset(original)
           and len(original) >= 2
           and not any(c in _DIGIT_CHARS for c in original)):
+        final = original
+
+    elif ('点' in original
+          and r_pos < len(string)
+          and string[r_pos] == '刻'):
+        # “三点一刻”等时间表达不是小数“3.1刻”
         final = original
 
     else:

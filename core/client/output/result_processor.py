@@ -24,6 +24,7 @@ from core.client.udp.udp_broadcaster import broadcast_output_udp
 from core.tools.zhconv import convert as zhconv_convert
 from core.client.audio.file_manager import AudioFileManager
 from core.client.llm.llm_write_md import write_llm_md
+from core.output_history import record_output
 
 if TYPE_CHECKING:
     from core.client.state import ClientState
@@ -47,6 +48,14 @@ async def _auto_enter(delay: float) -> None:
     await asyncio.sleep(delay)
     keyboard.press_and_release('enter')
     logger.debug(f"自动回车已发送 (延迟 {delay}s)")
+
+
+def _safe_record_output(task_id: str, text: str) -> None:
+    """记录输出历史；任何故障都不能阻塞识别。"""
+    try:
+        record_output(task_id, text)
+    except Exception:
+        logger.debug("输出历史记录失败")
 
 
 class ResultProcessor:
@@ -191,6 +200,7 @@ class ResultProcessor:
 
         if message.is_final:
             logger.info(f"收到最终识别结果: {text}, 时延: {delay:.2f}s")
+            self.app.stream.observe_recognition_result(text)
         else:
             logger.debug(
                 f"接收到识别结果，文本: {text[:50]}{'...' if len(text) > 50 else ''}, "
@@ -200,6 +210,18 @@ class ResultProcessor:
         # 如果非最终结果，继续等待
         if not message.is_final:
             return
+
+        # 上下文排序纠错：仅最终结果且开启热词时，在普通纠错前基于原始文本执行
+        if Config.hot and original_text:
+            try:
+                text = self.hotword.correct_with_context(original_text)
+            except Exception:
+                logger.debug("上下文排序纠错失败，回退原文本")
+                text = original_text
+            try:
+                self.hotword.observe_context(original_text)
+            except Exception:
+                logger.debug("上下文排序观察失败")
 
         # 繁体转换
         if Config.traditional_convert:
@@ -220,6 +242,9 @@ class ResultProcessor:
         # 3. 正则替换
         text = self.hotword.get_rule_corrector().substitute(text)
         hotword_elapsed = time.monotonic() - hotword_start
+
+        # 尝试上屏前先保存热词规则后的最终文本；即使无焦点/输出失败也能找回
+        _safe_record_output(message.task_id, text)
 
         # 保存最近一次识别结果
         self.state.last_recognition_text = text
@@ -271,13 +296,24 @@ class ResultProcessor:
         # LLM 处理和输出
         llm_result = None
         if Config.llm_enabled:
-            llm_result = await self.app.llm.process_and_output(
-                text,
-                paste=paste,
-                matched_hotwords=potential_hotwords  # 传递上下文热词给 LLM
-            )
+            try:
+                llm_result = await self.app.llm.process_and_output(
+                    text,
+                    paste=paste,
+                    matched_hotwords=None  # 不向 LLM 传递候选热词，避免词表提示泄漏
+                )
+            except Exception as e:
+                logger.warning(f"LLM 处理失败: {e}")
+                llm_result = None
+            if llm_result is not None:
+                llm_text = getattr(llm_result, "result", "")
+                if isinstance(llm_text, str) and llm_text.strip():
+                    _safe_record_output(message.task_id, llm_text)
         else:
-            await self.output.output(text, paste=paste)
+            try:
+                await self.output.output(text, paste=paste)
+            except Exception as e:
+                logger.warning(f"文本输出失败: {e}")
             self.state.set_output_text(text)
             broadcast_output_udp(text)
 

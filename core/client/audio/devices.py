@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import logging
 from ctypes import wintypes
 from typing import Any
 
@@ -86,44 +87,61 @@ def refresh_portaudio_devices() -> None:
         initialize()
 
 
-def _input_candidates() -> list[dict[str, Any]]:
+def windows_default_input() -> tuple[str, str]:
+    """实时读取 Windows 默认录音设备（eConsole），不使用通讯默认设备或 PA 缓存。"""
+    import comtypes
+    from pycaw.utils import AudioUtilities
+    from pycaw.api.mmdeviceapi import PROPERTYKEY
+
+    comtypes.CoInitialize()
     try:
-        default_device = dict(sd.query_devices(kind="input"))
+        endpoint = AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(1, 0)
+        # 仅读取设备名称，避免遍历与选设备无关的驱动属性。
+        key = PROPERTYKEY()
+        key.fmtid = comtypes.GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}")
+        key.pid = 14
+        value = endpoint.OpenPropertyStore(0).GetValue(key)
+        try:
+            return endpoint.GetId(), str(value.GetValue())
+        finally:
+            value.clear()
+    finally:
+        comtypes.CoUninitialize()
+
+
+def _input_candidates() -> list[dict[str, Any]]:
+    if os.name == "nt":
+        try:
+            endpoint_id, name = windows_default_input()
+            hostapis = sd.query_hostapis()
+            # WASAPI 保留完整端点名；MME 可能截断名称，且默认值可能是旧快照。
+            matches = [
+                dict(device, endpoint_id=endpoint_id)
+                for device in sd.query_devices()
+                if device.get("max_input_channels", 0) > 0
+                and hostapis[device["hostapi"]]["name"] == "Windows WASAPI"
+                and device["name"] == name
+            ]
+            if len(matches) == 1:
+                return matches
+            logging.getLogger(__name__).warning(
+                "系统默认麦克风无法唯一映射，等待设备刷新，不切换其他麦克风: %s (%s), matches=%s",
+                name, endpoint_id, len(matches),
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning("读取系统默认麦克风失败，等待恢复: %s", exc)
+        return []
+
+    # 非 Windows 平台同样只使用系统默认输入，不按枚举顺序猜测。
+    try:
+        device = dict(sd.query_devices(kind="input"))
+        return [device] if device.get("max_input_channels", 0) > 0 else []
     except (sd.PortAudioError, ValueError):
-        default_device = None
-
-    devices = [
-        dict(device)
-        for device in sd.query_devices()
-        if device.get("max_input_channels", 0) > 0 and not is_unsuitable_input(device)
-    ]
-    if default_device and is_unsuitable_input(default_device):
-        default_device = None
-    remote_session = is_remote_session()
-    if not remote_session:
-        devices = [device for device in devices if not is_remote_input(device)]
-        if default_device and is_remote_input(default_device):
-            default_device = None
-
-    default_index = default_device.get("index") if default_device else None
-
-    def rank(device: dict[str, Any]) -> tuple[int, int]:
-        name = str(device.get("name", "")).casefold()
-        if device.get("index") == default_index:
-            priority = 0
-        elif remote_session and is_remote_input(device):
-            priority = 1
-        elif any(marker in name for marker in _PREFERRED_MIC_MARKERS):
-            priority = 2
-        else:
-            priority = 3
-        return priority, int(device.get("index", 999999))
-
-    return sorted(devices, key=rank)
+        return []
 
 
 def input_candidates(*, refresh: bool = False, refresh_if_empty: bool = True) -> list[dict[str, Any]]:
-    """按当前会话排序输入设备；本机会话不会选残留的“远程音频”。"""
+    """只返回系统当前默认输入；不可用时等待，不回退到其他麦克风。"""
     with _PORTAUDIO_LOCK:
         if refresh:
             refresh_portaudio_devices()
@@ -135,5 +153,5 @@ def input_candidates(*, refresh: bool = False, refresh_if_empty: bool = True) ->
 
 
 def preferred_input_device(*, refresh: bool = False) -> dict[str, Any] | None:
-    candidates = input_candidates(refresh=refresh)
+    candidates = input_candidates(refresh=refresh, refresh_if_empty=refresh)
     return candidates[0] if candidates else None

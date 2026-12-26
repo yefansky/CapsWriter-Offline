@@ -275,8 +275,7 @@ def parse_tokens(tokens):
                 value = f"{value}.{''.join(decimal_digits)}"
                 consumed = k - i
             else:
-                value = f"{value}."
-                consumed += 1
+                return None
 
         numbers.append(value)
         i += consumed
