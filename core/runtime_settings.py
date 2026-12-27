@@ -23,6 +23,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         {"key": "x2", "type": "mouse", "suppress": True, "hold_mode": True, "enabled": True},
     ],
     "remove_fillers": True,
+    "text_polish": False,
 }
 
 
@@ -44,6 +45,7 @@ def load_settings() -> dict[str, Any]:
         result["shortcuts"] = deepcopy(DEFAULT_SETTINGS["shortcuts"])
     remove_fillers = saved.get("remove_fillers")
     result["remove_fillers"] = remove_fillers if type(remove_fillers) is bool else True
+    result["text_polish"] = saved.get("text_polish") is True
     return result
 
 

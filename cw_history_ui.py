@@ -385,12 +385,14 @@ class RemoveFillersToggle(tk.Canvas):
         master: tk.Misc,
         *,
         checked: bool = True,
+        label: str = "去语气词",
         command=None,
         colors: dict[str, str] | None = None,
         font: tuple | str = "TkDefaultFont",
         outer_bg: str | None = None,
     ) -> None:
         self.colors = dict(colors or PALETTE)
+        self._label = label
         self._checked = bool(checked)
         self._command = command
         self._font = font
@@ -439,7 +441,7 @@ class RemoveFillersToggle(tk.Canvas):
     def _measure(self) -> None:
         try:
             measure_font = tkfont.Font(root=self, font=self._font)
-            text_width = measure_font.measure("去语气词")
+            text_width = measure_font.measure(self._label)
         except (tk.TclError, TypeError):
             text_width = 54
         self._req_w = max(92, 11 + 16 + 7 + int(text_width) + 11)
@@ -546,7 +548,7 @@ class RemoveFillersToggle(tk.Canvas):
             colors["text"] if self._hovered else colors["muted"]
         )
         self.create_text(
-            box_x2 + 7, h / 2, text="去语气词", fill=text_color,
+            box_x2 + 7, h / 2, text=self._label, fill=text_color,
             font=self._font, anchor="w", tags=("cw_filler_toggle_text",),
         )
 
@@ -632,6 +634,20 @@ class RecentOutputsPage(tk.Frame):
         )
         self.remove_fillers_toggle.pack(side="left", padx=(8, 0))
         self.filler_toggle = self.remove_fillers_toggle
+        try:
+            text_polish_checked = load_settings().get("text_polish") is True
+        except Exception:
+            text_polish_checked = False
+        self.text_polish_toggle = RemoveFillersToggle(
+            toolbar,
+            checked=text_polish_checked,
+            label="文本润色",
+            command=self.toggle_text_polish,
+            colors=colors,
+            font=self.bold_small_font,
+            outer_bg=colors["background"],
+        )
+        self.text_polish_toggle.pack(side="left", padx=(8, 0))
         self.search_placeholder = tk.Label(
             self.search_entry, text="搜索输出内容或时间", background=colors["surface"],
             foreground=colors["subtle"], font=self.body_font, anchor="w",
@@ -812,6 +828,18 @@ class RecentOutputsPage(tk.Frame):
             self.remove_fillers_toggle.set_checked(self.remove_fillers)
         except tk.TclError:
             pass
+
+    def toggle_text_polish(self) -> bool:
+        try:
+            new_value = not (load_settings().get("text_polish") is True)
+            save_settings({"text_polish": new_value})
+        except Exception:
+            self._set_status("文本润色设置保存失败，未改变")
+            return False
+        self.text_polish_toggle.set_checked(new_value)
+        state = "开启" if new_value else "关闭"
+        self._set_status(f"文本润色已{state}，下一次输入生效，仅处理重复和明确改口")
+        return True
 
     def toggle_remove_fillers(self) -> bool:
         """切换去语气词开关；仅更新下一次输入设置，不改动已存记录。"""

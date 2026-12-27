@@ -335,6 +335,21 @@ class FillerSwitchUiTests(unittest.TestCase):
         self.assertEqual(self.page.displayed_ids, before_displayed)
         self.assertEqual(self.clear_calls, 0)
 
+    def test_text_polish_toggle_persists_and_keeps_remove_fillers(self):
+        self._write_settings({"remove_fillers": False})
+        self.page = self._make_page()
+        self.root.update()
+        self.assertFalse(self.page.text_polish_toggle.checked)
+        self.assertGreater(self.page.text_polish_toggle.winfo_width(), 0)
+        self.page.toggle_text_polish()
+        settings = self._read_settings()
+        self.assertTrue(settings.get("text_polish"))
+        self.assertFalse(settings.get("remove_fillers"))
+        self.page.toggle_text_polish()
+        settings = self._read_settings()
+        self.assertFalse(settings.get("text_polish"))
+        self.assertFalse(settings.get("remove_fillers"))
+
     def test_narrow_860_content_width_keeps_toggle_and_search_unobscured(self):
         # 启动管理器 860px 紧凑布局：132px 侧栏 + 两侧 14px 留白后内容宽 700px。
         self.root.geometry("700x460+30+30")

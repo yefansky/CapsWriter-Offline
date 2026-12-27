@@ -60,32 +60,44 @@ def _safe_record_output(task_id: str, text: str) -> None:
         logger.debug("输出历史记录失败")
 
 
-def _fillers_enabled() -> bool:
-    """读取语气词清理开关；配置异常时按默认开启安全回退。"""
+def _clean_output(text: str, llm=None) -> str:
     try:
         from core.runtime_settings import load_settings
         settings = load_settings()
-        if isinstance(settings, dict):
-            value = settings.get("remove_fillers", True)
-            if isinstance(value, bool):
-                return value
     except Exception:
-        logger.debug("读取语气词清理配置失败，按默认开启处理")
-    return True
-
-
-def _remove_fillers(text: str) -> str:
-    """按配置清理语气词；开关关闭或清理异常时保持原文。"""
-    if not text or not _fillers_enabled():
-        return text
-    try:
-        from core.client.output.fillers import clean_fillers
-        cleaned = clean_fillers(text)
-        if isinstance(cleaned, str):
-            return cleaned
-    except Exception:
-        logger.debug("语气词清理失败，回退原文本")
-    return text
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    current = text
+    if settings.get("remove_fillers") is not False and current:
+        try:
+            from core.client.output.fillers import clean_fillers
+            cleaned = clean_fillers(current)
+            if isinstance(cleaned, str):
+                current = cleaned
+        except Exception:
+            pass
+    if settings.get("text_polish") is True and current:
+        try:
+            from cw_polish import polish
+            polished = polish(current)
+            if (
+                isinstance(polished, str)
+                and polished.strip()
+                and len(polished) < len(current)
+            ):
+                it = iter(current)
+                if all(ch in it for ch in polished):
+                    if llm is None:
+                        current = polished
+                    else:
+                        old_role = llm.detect_role(current)[0]
+                        new_role = llm.detect_role(polished)[0]
+                        if not old_role and not new_role:
+                            current = polished
+        except Exception:
+            pass
+    return current
 
 
 class ResultProcessor:
@@ -388,7 +400,7 @@ class ResultProcessor:
 
         # 4. 清理语气词：位于热词纠正、规则替换之后，空白收尾之前；不受热词开关影响
         hotword_text = text
-        cleaned_text = _remove_fillers(text)
+        cleaned_text = _clean_output(text, self.app.llm if Config.llm_enabled else None)
         fillers_removed = cleaned_text != hotword_text
         text = cleaned_text
 
