@@ -1,6 +1,5 @@
 # coding: utf-8
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,11 +17,11 @@ from core.software_update import (
 
 
 class FakeResponse:
-    def __init__(self, payload: dict):
-        self.payload = json.dumps(payload).encode("utf-8")
+    def __init__(self, final_url: str):
+        self.final_url = final_url
 
-    def read(self):
-        return self.payload
+    def geturl(self):
+        return self.final_url
 
     def __enter__(self):
         return self
@@ -49,30 +48,30 @@ class SoftwareUpdateTests(unittest.TestCase):
             self.assertTrue(is_installed(root))
 
     def test_same_tag_reports_no_update(self):
-        payload = {"tag_name": "v2.6.4", "assets": []}
-        with patch("core.software_update.urlopen", return_value=FakeResponse(payload)):
+        response = FakeResponse("https://github.com/owner/repo/releases/tag/v2.6.4")
+        with patch("core.software_update.urlopen", return_value=response):
             self.assertIsNone(check_for_update(ReleaseInfo("owner/repo", "v2.6.4", "release")))
 
-    def test_new_release_requires_installer_and_checksum(self):
-        payload = {
-            "tag_name": "v2.6.5",
-            "name": "CapsWriter v2.6.5",
-            "html_url": "https://example.test/release",
-            "assets": [
-                {"name": INSTALLER_ASSET, "browser_download_url": "https://example.test/setup.exe"},
-                {"name": CHECKSUM_ASSET, "browser_download_url": "https://example.test/SHA256SUMS.txt"},
-            ],
-        }
-        with patch("core.software_update.urlopen", return_value=FakeResponse(payload)):
+    def test_new_release_uses_web_redirect_and_fixed_asset_names(self):
+        response = FakeResponse("https://github.com/owner/repo/releases/tag/v2.6.5")
+        with patch("core.software_update.urlopen", return_value=response) as mocked:
             candidate = check_for_update(ReleaseInfo("owner/repo", "v2.6.4", "release"))
+        requested = mocked.call_args.args[0].full_url
+        self.assertEqual(requested, "https://github.com/owner/repo/releases/latest")
+        self.assertNotIn("api.github.com", requested)
         self.assertEqual(candidate.tag, "v2.6.5")
-        self.assertEqual(candidate.installer_url, "https://example.test/setup.exe")
+        self.assertEqual(
+            candidate.installer_url,
+            f"https://github.com/owner/repo/releases/download/v2.6.5/{INSTALLER_ASSET}",
+        )
+        self.assertEqual(
+            candidate.checksum_url,
+            f"https://github.com/owner/repo/releases/download/v2.6.5/{CHECKSUM_ASSET}",
+        )
+        self.assertEqual(candidate.release_url, "https://github.com/owner/repo/releases/tag/v2.6.5")
 
-    def test_new_release_without_checksum_is_rejected(self):
-        payload = {
-            "tag_name": "v2.6.5",
-            "assets": [{"name": INSTALLER_ASSET, "browser_download_url": "https://example.test/setup.exe"}],
-        }
-        with patch("core.software_update.urlopen", return_value=FakeResponse(payload)):
-            with self.assertRaisesRegex(UpdateCheckError, "SHA256SUMS"):
+    def test_invalid_redirect_is_rejected(self):
+        response = FakeResponse("https://github.com/owner/repo/releases/latest")
+        with patch("core.software_update.urlopen", return_value=response):
+            with self.assertRaisesRegex(UpdateCheckError, "跳转地址无效"):
                 check_for_update(ReleaseInfo("owner/repo", "v2.6.4", "release"))

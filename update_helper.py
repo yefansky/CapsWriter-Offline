@@ -87,7 +87,14 @@ class UpdateWindow(tk.Tk):
             os.replace(part, installer)
             self.after(0, lambda: self.detail.configure(text="正在安装最新版本…"))
             subprocess.run(
-                [str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
+                [
+                    str(installer),
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/NOREDIRECTIONGUARD",
+                    "/CLOSEAPPLICATIONS",
+                ],
                 check=True,
             )
             restart = Path(self.args.restart_exe)

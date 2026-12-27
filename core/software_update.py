@@ -66,43 +66,46 @@ def is_installed(root: Path = ROOT_DIR) -> bool:
     return (root / "installation.json").is_file()
 
 
-def _asset_url(assets: list[dict], name: str) -> str:
-    for asset in assets:
-        if asset.get("name") == name and isinstance(asset.get("browser_download_url"), str):
-            return asset["browser_download_url"]
-    raise UpdateCheckError(f"最新版本缺少发布文件：{name}")
+def _latest_tag(info: ReleaseInfo, timeout: int) -> str:
+    """从 GitHub 网页跳转读取最新正式版标签。
+
+    匿名 GitHub REST API 按出口 IP 限 60 次/小时，多个软件共用同一出口时
+    会同时返回 403。网页端的 releases/latest 跳转不占该配额；资产名是发布
+    契约，下载后仍由更新助手按 SHA-256 校验。
+    """
+    endpoint = f"https://github.com/{info.repository}/releases/latest"
+    request = Request(
+        endpoint,
+        headers={"User-Agent": "CapsWriter-Offline-Updater/1.0"},
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            final_url = response.geturl()
+    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        raise UpdateCheckError(f"无法检查更新：{exc}") from exc
+
+    path = final_url.split("?", 1)[0].rstrip("/")
+    marker = "/releases/tag/"
+    if marker not in path:
+        raise UpdateCheckError("最新 Release 跳转地址无效")
+    tag = path.split(marker, 1)[1]
+    if not tag or "/" in tag:
+        raise UpdateCheckError("最新 Release 未提供有效版本标签")
+    return tag
 
 
 def check_for_update(info: ReleaseInfo, timeout: int = 12) -> UpdateCandidate | None:
     """查询最新稳定版；相同 tag 即表示当前已是最新。"""
     if not info.update_enabled:
         return None
-    endpoint = f"https://api.github.com/repos/{info.repository}/releases/latest"
-    request = Request(
-        endpoint,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "CapsWriter-Offline-Updater/1.0",
-        },
-    )
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise UpdateCheckError(f"无法检查更新：{exc}") from exc
-
-    tag = str(payload.get("tag_name") or "").strip()
-    if not tag:
-        raise UpdateCheckError("最新 Release 未提供版本标签")
+    tag = _latest_tag(info, timeout)
     if tag == info.tag:
         return None
-    assets = payload.get("assets")
-    if not isinstance(assets, list):
-        raise UpdateCheckError("最新 Release 未提供可下载文件")
+    download_base = f"https://github.com/{info.repository}/releases/download/{tag}"
     return UpdateCandidate(
         tag=tag,
-        name=str(payload.get("name") or tag),
-        installer_url=_asset_url(assets, INSTALLER_ASSET),
-        checksum_url=_asset_url(assets, CHECKSUM_ASSET),
-        release_url=str(payload.get("html_url") or ""),
+        name=tag,
+        installer_url=f"{download_base}/{INSTALLER_ASSET}",
+        checksum_url=f"{download_base}/{CHECKSUM_ASSET}",
+        release_url=f"https://github.com/{info.repository}/releases/tag/{tag}",
     )

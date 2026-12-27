@@ -20,6 +20,7 @@ DefaultDirName={localappdata}\Programs\CapsWriter-Offline
 DefaultGroupName=CapsWriter Offline
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+RedirectionGuard=no
 OutputDir={#OutputDir}
 OutputBaseFilename=CapsWriter-Offline-Setup
 SetupIconFile=..\assets\cw-voice.ico
