@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from typing import TYPE_CHECKING, Optional
 
@@ -77,10 +78,16 @@ def _clean_output(text: str, llm=None) -> str:
                 current = cleaned
         except Exception:
             pass
-    if settings.get("text_polish") is True and current:
+    if settings.get("text_polish") is not True:
+        learning = sys.modules.get("core.polish_learning")
+        if learning is not None:
+            learning.learner.clear()
+    elif current:
         try:
             from cw_polish import polish
-            polished = polish(current)
+            from core.polish_learning import learner
+            learner.request()
+            polished = polish(current, learner.snapshot())
             if (
                 isinstance(polished, str)
                 and polished.strip()

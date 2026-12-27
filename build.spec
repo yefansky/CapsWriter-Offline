@@ -90,6 +90,7 @@ client_hiddenimports = hiddenimports + [
     'tkinter.ttk',
     'core.output_history',
     'cw_ui',
+    'cw_polish',
 ]
 
 # # 对所有模块用 .py 源码而非 .pyc（猴子补丁 _get_module_collection_mode）

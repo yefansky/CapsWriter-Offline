@@ -59,6 +59,7 @@ except:
 # 隐藏导入 - 确保所有需要的模块都被包含
 hiddenimports += [
     'websockets',
+    'cw_polish',
     'websockets.client',
     'websockets.server',
     'rich',

@@ -26,12 +26,29 @@ CREATE TABLE IF NOT EXISTS output_history (
 """
 
 
-@contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    """短忙等待打开数据库；调用方负责向数据库写入的实际内容。"""
+def _path() -> Path:
     path = Path(DB_PATH)
     if path == _DEFAULT_DB_PATH:
         path = Path(runtime_settings.ROOT_DIR) / "logs" / "output-history.sqlite3"
+    return path
+
+
+def history_epoch():
+    """仅读取清空代次。锁冲突时本次仅用静态词表。"""
+    path = _path()
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
+        try:
+            return (str(path), conn.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+
+
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_SECONDS)
     try:
@@ -116,6 +133,9 @@ def clear_outputs() -> None:
     try:
         with _connect() as conn:
             conn.execute("DELETE FROM output_history")
+            # 专用库的清空代次与删除在同一事务提交。
+            epoch = conn.execute("PRAGMA user_version").fetchone()[0]
+            conn.execute(f"PRAGMA user_version = {(epoch + 1) & 0x7fffffff}")
             conn.commit()
     except Exception:
         pass
