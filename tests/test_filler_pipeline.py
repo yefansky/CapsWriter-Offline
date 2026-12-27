@@ -328,6 +328,11 @@ class FillerPipelineTests(unittest.TestCase):
         self.assertEqual(app.state.last_output_text, "规则内容")
         self.assertEqual(self.udp_outputs, ["规则内容"])
 
+    def test_pipe_polish_repeated_give(self):
+        app = self.run_processor(StubHotword(), self.make_message("帮你给给给点建议"), settings={"text_polish": True, "remove_fillers": False})
+        self.assertEqual(app.output.outputs, ["帮你给点建议"])
+        self.assertEqual(self.recorded_history, [("task-filler", "帮你给点建议")])
+
     def test_text_polish_duplicate_and_external_prompt_fallback(self):
         from unittest import mock
         app = self.run_processor(StubHotword(), self.make_message("我我觉得"), settings={"remove_fillers": False, "text_polish": True})

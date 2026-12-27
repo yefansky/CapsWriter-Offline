@@ -8,6 +8,21 @@ from cw_polish import polish
 from core import runtime_settings
 
 class TestPolishText(unittest.TestCase):
+    def test_unit_polish_repeated_characters(self):
+        self.assertEqual(polish("帮你给给给点建议。"), "帮你给点建议。")
+        self.assertEqual(polish("给给点意见"), "给点意见")
+        self.assertEqual(polish("我我我觉得"), "我觉得")
+        self.assertEqual(polish("这这这个"), "这个")
+        self.assertEqual(polish("然然然后"), "然后")
+        self.assertEqual(polish("把把把文件"), "把文件")
+        for text in ("喂喂喂！", "哈哈哈", "好好好", "不不不", "对对对", "看看", "走走走", "看看看", "交给给我写信的人"):
+            self.assertEqual(polish(text), text)
+        self.assertEqual(polish('"给给给点建议"'), '"给给给点建议"')
+        self.assertEqual(polish("`给给给点建议`"), "`给给给点建议`")
+        self.assertEqual(polish("https://example.org/给给给点建议"), "https://example.org/给给给点建议")
+        self.assertEqual(polish("1111"), "1111")
+        self.assertEqual(polish("AAA"), "AAA")
+
     def test_positive_cases_are_polished(self):
         cases = {
             "我经常经常会说": "我经常会说",

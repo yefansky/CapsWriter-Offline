@@ -45,7 +45,16 @@ DIRECT = [
 ]
 
 
+def _collapse_runs(s: str) -> str:
+    # 仅折叠常见功能字的三连及以上，保留强调、应答和拟声词。
+    c = "给把我你他她它这那然去又在就也都很的得地了着过和跟与及或而但要会能让被到想用"
+    s = re.sub(rf"([{c}])\1{{2,}}", r"\1", s)
+    s = re.sub(r"(?<!交)(?<!留)给给(?=[点个你我他])", "给", s)
+    return s
+
+
 def _fix(s):
+    s = _collapse_runs(s)
     s = s.replace("录进录进去", "录进去")
     s = s.replace("整个文整个我", "整个我")
     for a, b in DIRECT:
